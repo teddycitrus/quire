@@ -2,7 +2,7 @@
 //! emphasis, alignment, indents, spacing, visibility and page breaks.
 
 use crate::doc::Align;
-use std::collections::HashMap;
+use crate::hash::Map;
 
 /// Declared values. `None` means the rule does not mention the property.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -64,7 +64,7 @@ struct Rule {
 pub struct Sheet {
     rules: Vec<Rule>,
     /// Rules by the class, id or tag of their rightmost part.
-    by_key: HashMap<Box<str>, Vec<u32>>,
+    by_key: Map<Box<str>, Vec<u32>>,
     any: Vec<u32>,
 }
 

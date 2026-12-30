@@ -6,6 +6,14 @@ use crate::json::{Json, obj};
 use crate::keys::*;
 use crate::look::Look;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Held while files are written, so background saves never overlap.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Background saves are numbered so an old one cannot overwrite a newer one.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
 
 pub struct Dirs {
     /// Roams with the user: settings and library.
@@ -263,19 +271,56 @@ impl Store {
     }
 
     pub fn save_settings(&self) {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let _ = write_atomic(&self.dirs.data.join("settings.json"), &settings_json(&self.settings).text());
     }
 
     /// Write one book back. The file is read again first, because another window may have
     /// saved its own book in the meantime.
     pub fn save_book(&mut self, b: &Book) {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        // Background saves that are still waiting are older than this one.
+        DONE.fetch_max(NEXT.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         self.reload_books();
-        self.books.retain(|o| o.id != b.id);
-        self.books.insert(0, b.clone());
+        self.put(b);
         self.write_books();
     }
 
+    fn put(&mut self, b: &Book) {
+        self.books.retain(|o| o.id != b.id);
+        self.books.insert(0, b.clone());
+    }
+
+    /// The same without waiting for the disk, which can take long enough to drop frames
+    /// when a virus scanner looks at every file.
+    pub fn save_book_soon(&mut self, b: &Book) {
+        self.put(b);
+        let (b, data, cache) = (b.clone(), self.dirs.data.clone(), self.dirs.cache.clone());
+        let order = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+        std::thread::spawn(move || {
+            let mut s = Store { dirs: Dirs { data, cache }, settings: Settings::default(), books: Vec::new() };
+            let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            // A newer save got here first.
+            if DONE.fetch_max(order, Ordering::Relaxed) > order {
+                return;
+            }
+            s.reload_books();
+            s.put(&b);
+            s.write_books();
+        });
+    }
+
+    /// Settings, also without waiting.
+    pub fn save_settings_soon(&self) {
+        let (p, t) = (self.dirs.data.join("settings.json"), settings_json(&self.settings).text());
+        std::thread::spawn(move || {
+            let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = write_atomic(&p, &t);
+        });
+    }
+
     pub fn save_books(&mut self, new: Vec<Book>) {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_books();
         for b in new {
             if !self.books.iter().any(|o| o.id == b.id) {
@@ -286,6 +331,7 @@ impl Store {
     }
 
     pub fn remove(&mut self, id: &str) {
+        let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_books();
         self.books.retain(|o| o.id != id);
         self.write_books();
@@ -347,6 +393,13 @@ mod tests {
         a.remove("two");
         b.reload_books();
         assert_eq!(b.books.len(), 1);
+        // Background saves end up on disk in order.
+        for pos in 0..20 {
+            a.save_book_soon(&Book { pos, ..mk("three", 3.0) });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        b.reload_books();
+        assert_eq!(b.books.iter().find(|b| b.id == "three").map(|b| b.pos), Some(19));
         let _ = std::fs::remove_dir_all(d.data.parent().unwrap());
     }
 }

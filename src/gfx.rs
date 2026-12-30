@@ -39,7 +39,8 @@ pub struct Gfx {
     pub generation: u32,
 }
 
-fn device() -> Result<ID3D11Device> {
+/// The slowest step of starting up. Does not need a window, so it can begin first.
+pub fn device() -> Result<ID3D11Device> {
     let mut d = None;
     let mut last = Err(E_FAIL.into());
     for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
@@ -60,9 +61,12 @@ pub fn dwrite() -> Result<IDWriteFactory3> {
 impl Gfx {
     /// With no window, drawing goes to an offscreen bitmap that `save_png` can write out.
     pub fn new(hwnd: Option<HWND>, dw: IDWriteFactory3, px: (u32, u32), scale: f32) -> Result<Gfx> {
+        Gfx::with_device(device()?, hwnd, dw, px, scale)
+    }
+
+    pub fn with_device(d3d: ID3D11Device, hwnd: Option<HWND>, dw: IDWriteFactory3, px: (u32, u32), scale: f32) -> Result<Gfx> {
         unsafe {
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d3d = device()?;
             let dxgi: IDXGIDevice1 = d3d.cast()?;
             let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let brush = dc.CreateSolidColorBrush(&rgb(0).f(), None)?;
@@ -171,13 +175,6 @@ impl Gfx {
         r != DXGI_ERROR_DEVICE_REMOVED && r != DXGI_ERROR_DEVICE_RESET
     }
 
-    /// Release driver memory that is only needed while drawing.
-    pub fn trim(&self) {
-        if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
-            unsafe { d.Trim() }
-        }
-    }
-
     pub fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c.f()) };
         &self.brush
@@ -230,6 +227,12 @@ impl Gfx {
         unsafe { self.dc.DrawTextLayout(v2(x, y), l, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP) }
     }
 
+    /// ClearType needs so much room per glyph that a screen of Chinese overflows the
+    /// system's glyph cache and is drawn from scratch every frame. Grayscale fits.
+    pub fn compact_text(&self, on: bool) {
+        unsafe { self.dc.SetTextAntialiasMode(if on { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE } else { D2D1_TEXT_ANTIALIAS_MODE_DEFAULT }) }
+    }
+
     pub fn clip(&self, r: Rect) {
         self.clips.set(self.clips.get() + 1);
         unsafe { self.dc.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
@@ -268,31 +271,17 @@ impl Gfx {
 
     /// Render an SVG to pixels. Returns `None` for drawings the system cannot handle.
     pub fn svg(&self, data: &[u8], size: impl Fn(f32, f32) -> (u32, u32)) -> Option<Pixels> {
-        unsafe {
-            let dc: ID2D1DeviceContext5 =
-                self.d2d.cast::<ID2D1Factory1>().ok()?.CreateDevice(&self.d3d.cast::<IDXGIDevice>().ok()?).ok()?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok()?.cast().ok()?;
-            let stream = mem_stream(data)?;
-            let natural = svg_size(&String::from_utf8_lossy(data));
-            let (w, h) = size(natural.0, natural.1);
-            let doc = dc.CreateSvgDocument(&stream, D2D_SIZE_F { width: natural.0, height: natural.1 }).ok()?;
-            let mut p = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: FORMAT, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                ..Default::default()
-            };
-            let sz = D2D_SIZE_U { width: w, height: h };
-            let t = dc.CreateBitmap(sz, None, 0, &p).ok()?;
-            dc.SetTarget(&t);
-            dc.BeginDraw();
-            dc.Clear(None);
+        let c = Canvas::on(&self.d2d, &self.d3d)?;
+        let natural = svg_size(&String::from_utf8_lossy(data));
+        let (w, h) = size(natural.0, natural.1);
+        c.draw(w, h, None, |dc| unsafe {
+            let dc: ID2D1DeviceContext5 = dc.cast()?;
+            let stream = mem_stream(data).ok_or(E_FAIL)?;
+            let doc = dc.CreateSvgDocument(&stream, D2D_SIZE_F { width: natural.0, height: natural.1 })?;
             dc.SetTransform(&Matrix3x2::scale(w as f32 / natural.0, h as f32 / natural.1));
             dc.DrawSvgDocument(&doc);
-            dc.EndDraw(None, None).ok()?;
-            p.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            read_back(&dc, &t, sz, &p)
-        }
+            Ok(())
+        })
     }
 
     pub fn save_png(&self, path: &str) -> Result<()> {
@@ -308,6 +297,49 @@ impl Gfx {
             let t = self.target.as_ref().ok_or(E_FAIL)?;
             let px = read_back(&self.dc, t, sz, &p).ok_or(E_FAIL)?;
             encode_png(&px, path)
+        }
+    }
+}
+
+/// Draws into memory instead of a window.
+pub struct Canvas {
+    dc: ID2D1DeviceContext,
+    pub device: IDXGIDevice,
+}
+
+impl Canvas {
+    fn on(d2d: &ID2D1Factory1, d3d: &ID3D11Device) -> Option<Canvas> {
+        unsafe {
+            let device: IDXGIDevice = d3d.cast().ok()?;
+            Some(Canvas { dc: d2d.CreateDevice(&device).ok()?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok()?, device })
+        }
+    }
+
+    /// A canvas with a graphics device of its own, for use away from the UI thread.
+    pub fn new() -> Option<Canvas> {
+        unsafe { Canvas::on(&D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?, &device().ok()?) }
+    }
+
+    pub fn draw(&self, w: u32, h: u32, bg: Option<Color>, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Option<Pixels> {
+        unsafe {
+            let mut p = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: FORMAT, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let sz = D2D_SIZE_U { width: w, height: h };
+            let t = self.dc.CreateBitmap(sz, None, 0, &p).ok()?;
+            self.dc.SetTarget(&t);
+            self.dc.BeginDraw();
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.Clear(bg.map(|c| c.f()).as_ref().map(|c| c as *const _));
+            let ok = f(&self.dc).is_ok();
+            let ok = self.dc.EndDraw(None, None).is_ok() && ok;
+            self.dc.SetTarget(None);
+            p.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            if ok { read_back(&self.dc, &t, sz, &p) } else { None }
         }
     }
 }

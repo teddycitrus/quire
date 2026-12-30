@@ -222,7 +222,7 @@ fn canonical(name: &str) -> &'static str {
         "description",
         "date",
     ];
-    static INDEX: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    static INDEX: std::sync::OnceLock<crate::hash::Set<&'static str>> = std::sync::OnceLock::new();
     let ix = INDEX.get_or_init(|| TAGS.iter().copied().collect());
     let n = local(name);
     if let Some(t) = ix.get(n) {
@@ -289,6 +289,8 @@ fn scale8(v: f32) -> u8 {
 }
 
 pub fn parse(src: &str, cx: &Context, b: &mut Builder) {
+    // One allocation instead of a dozen doublings.
+    b.text.reserve(src.len() * 7 / 8);
     let mut lx = Lexer::new(src);
     let mut own = Sheet::default();
     let mut stack: Vec<Elem> = Vec::with_capacity(32);

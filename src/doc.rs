@@ -2,7 +2,7 @@
 //! a single UTF-16 text buffer plus flat arrays describing blocks and inline runs.
 //! UTF-16 is used because it is what DirectWrite, the clipboard and speech all take.
 
-use std::collections::HashMap;
+use crate::hash::Map;
 
 pub const BOLD: u16 = 1;
 pub const ITALIC: u16 = 2;
@@ -165,6 +165,8 @@ pub struct Doc {
     pub cover: Option<u32>,
     /// The book itself indents paragraphs rather than spacing them.
     pub indented: bool,
+    /// Written with thousands of different characters: Chinese, Japanese or Korean.
+    pub dense: bool,
     pub res: Box<dyn Resources>,
 }
 
@@ -311,6 +313,7 @@ impl Builder {
     /// Append text with HTML whitespace collapsing.
     pub fn push(&mut self, s: &str, st: Inline) {
         let b = s.as_bytes();
+        let double = memchr::memmem::Finder::new(b"  ");
         let mut i = 0;
         let mut from = NONE;
         while i < b.len() {
@@ -331,14 +334,14 @@ impl Builder {
             if from == NONE {
                 from = self.pos();
             }
-            // Copy everything up to the next whitespace in one go.
-            let run = b[i..].iter().position(|c| matches!(c, b' ' | b'\n' | b'\t' | b'\r' | 12)).map_or(b.len(), |n| i + n);
-            let part = &s[i..run];
-            if part.is_ascii() {
-                self.text.extend(part.bytes().map(u16::from));
-            } else {
-                self.text.extend(part.encode_utf16());
+            // Copy as far as possible in one go. A lone space between words needs no
+            // attention, so a stretch usually reaches to the end of the source line.
+            let line = memchr::memchr3(b'\n', b'\t', b'\r', &b[i..]).map_or(b.len(), |n| i + n);
+            let mut run = double.find(&b[i..line]).map_or(line, |n| i + n);
+            while b[run - 1] == b' ' {
+                run -= 1;
             }
+            append(&mut self.text, &s[i..run]);
             i = run;
         }
         if from != NONE {
@@ -356,7 +359,7 @@ impl Builder {
         if s.contains('\r') {
             self.text.extend(s.replace("\r\n", "\n").replace('\r', "\n").encode_utf16());
         } else {
-            self.text.extend(s.encode_utf16());
+            append(&mut self.text, s);
         }
         self.style(from, st);
     }
@@ -622,11 +625,26 @@ impl Builder {
     }
 }
 
+/// UTF-8 to UTF-16. Plain letters, which are nearly everything, are widened in bulk.
+fn append(out: &mut Vec<u16>, mut s: &str) {
+    while !s.is_empty() {
+        let b = s.as_bytes();
+        // Eight letters at a time.
+        let mut n = b.as_chunks::<8>().0.iter().take_while(|c| u64::from_ne_bytes(**c) & 0x8080_8080_8080_8080 == 0).count() * 8;
+        n += b[n..].iter().take_while(|c| **c < 0x80).count();
+        out.extend(b[..n].iter().map(|c| *c as u16));
+        s = &s[n..];
+        let n = s.bytes().position(|c| c < 0x80).unwrap_or(s.len());
+        out.extend(s[..n].encode_utf16());
+        s = &s[n..];
+    }
+}
+
 /// Joins chapters into one document and resolves every link and contents entry.
 pub struct Assembly {
     pub doc: Doc,
     pub image_keys: Vec<String>,
-    anchors: HashMap<String, u32>,
+    anchors: Map<String, u32>,
 }
 
 impl Assembly {
@@ -641,8 +659,8 @@ impl Assembly {
         let mut markers: Vec<Box<str>> = Vec::new();
         let mut raw_links: Vec<String> = Vec::new();
         let mut image_keys: Vec<String> = Vec::new();
-        let mut image_ids: HashMap<String, u32> = HashMap::new();
-        let mut anchors = HashMap::with_capacity(sum(|p| p.anchors.len()));
+        let mut image_ids: Map<String, u32> = Map::default();
+        let mut anchors = Map::with_capacity_and_hasher(sum(|p| p.anchors.len()), Default::default());
         let mut title = String::new();
         for p in parts {
             if title.is_empty() {
@@ -723,6 +741,7 @@ impl Assembly {
             images: image_keys.len() as u32,
             cover: None,
             indented: false,
+            dense: false,
             res: Box::new(NoResources),
         };
         normalize(&mut doc);
@@ -783,6 +802,9 @@ fn normalize(d: &mut Doc) {
         d.blocks.iter_mut().for_each(|b| b.scale = fix(b.scale));
         d.spans.iter_mut().for_each(|s| s.scale = fix(s.scale));
     }
+    let sample = d.text.iter().step_by(d.text.len() / 4096 + 1);
+    let (n, wide) = sample.fold((0u32, 0u32), |(n, w), c| (n + 1, w + (*c >= 0x2E80 && *c < 0xFB00) as u32));
+    d.dense = wide * 6 > n;
     let mut first = true;
     for b in &mut d.blocks {
         if first && b.kind == Kind::Para {

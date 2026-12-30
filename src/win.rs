@@ -350,10 +350,33 @@ fn run_later(h: HWND) {
 struct Moved<T>(T);
 unsafe impl<T> Send for Moved<T> {}
 
+/// Milliseconds since the process was created, written to the file named by QUIRE_TRACE.
+fn trace(what: &str) {
+    let Some(f) = std::env::var_os("QUIRE_TRACE") else { return };
+    use std::io::Write;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME::default(); 4];
+    let now = unsafe {
+        let [a, b, c, d] = &mut t;
+        let _ = GetProcessTimes(GetCurrentProcess(), a, b, c, d);
+        GetSystemTimePreciseAsFileTime()
+    };
+    let n = |t: &FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+        let _ = writeln!(f, "{:7.1} ms  {what}", (n(&now) - n(&t[0])) as f64 / 1e4);
+    }
+}
+
 pub fn run(files: Vec<PathBuf>) -> Result<()> {
+    trace("main");
     unsafe {
+        // The graphics driver takes longer than everything else together, so it starts
+        // first and the rest happens meanwhile.
+        let dev = std::thread::spawn(|| -> Result<Moved<_>> { Ok(Moved((gfx::device()?, gfx::dwrite()?))) });
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let store = Store::load(Dirs::standard());
+        trace("settings loaded");
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -387,10 +410,8 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             }
         }
 
-        // The graphics device is the slowest part of starting up, so it is created while
-        // COM, the book and the library load.
-        let (px, scale, raw) = (client(h), scale_of(h), h.0 as isize);
-        let dev = std::thread::spawn(move || -> Result<Moved<Gfx>> { Ok(Moved(Gfx::new(Some(HWND(raw as _)), gfx::dwrite()?, px, scale)?)) });
+        trace("window created");
+        let raw = h.0 as isize;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = PostMessageW(Some(HWND(raw as _)), WM_WAKE, WPARAM(0), LPARAM(0));
@@ -399,8 +420,12 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         let covers = store.dirs.cache.join("covers");
         let as_text = early.as_ref().is_some_and(|p| store.books.iter().any(|b| b.as_text && b.path == p.to_string_lossy()));
         let book = early.map(|p| (p.clone(), std::thread::spawn(move || std::panic::catch_unwind(|| load(&p, &covers, as_text)))));
-        let g = dev.join().map_err(|_| Error::from(E_FAIL))??.0;
+        let (d3d, dw) = dev.join().map_err(|_| Error::from(E_FAIL))??.0;
+        trace("driver ready");
+        let g = Gfx::with_device(d3d, Some(h), dw, client(h), scale_of(h))?;
+        trace("graphics ready");
         let mut app = App::new(g, store, wake)?;
+        trace("app ready");
         if let Some((p, t)) = book {
             match t.join() {
                 Ok(Ok(r)) => app.loaded(r),
@@ -410,9 +435,11 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             app.drop_files(files);
         }
         APP.set(Some(app));
+        trace("book ready");
         run_later(h);
         // Draw before showing so the window never flashes white.
         draw(h, false);
+        trace("first frame");
         // Automated tests keep the window behind whatever the user is doing.
         let quiet = std::env::var_os("QUIRE_BACKGROUND").is_some();
         if quiet {
@@ -430,6 +457,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         );
         let _ = UpdateWindow(h);
 
+        trace("shown");
         let mut msg = MSG::default();
         let mut idle = false;
         'run: loop {

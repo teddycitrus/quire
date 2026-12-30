@@ -8,6 +8,7 @@ pub mod file;
 pub mod formats;
 pub mod geom;
 pub mod gfx;
+pub mod hash;
 pub mod html;
 pub mod hyphen;
 pub mod json;

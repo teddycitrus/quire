@@ -23,6 +23,15 @@ fn main() {
     table += "];\n";
     std::fs::write(Path::new(&out).join("patterns.rs"), table).unwrap();
 
+    // Loaded by Windows the first time one of their functions is called. Most sessions never
+    // use the network, the MP3 decoder or the password store.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        for d in ["winhttp", "bcrypt", "mfplat", "mfreadwrite", "shlwapi", "api-ms-win-shcore-stream-winrt-l1-1-0"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll");
+        }
+    }
+
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     if let Ok(ico) = std::fs::read("assets/icon.ico") {

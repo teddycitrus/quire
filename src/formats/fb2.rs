@@ -53,10 +53,9 @@ pub fn load(s: String) -> Result<Doc> {
                 _ => {}
             },
             Tok::Open { name, attrs, .. } if info && local(name) == "image" => cover = attr_local(attrs, "href").map(|h| h.trim_start_matches('#').to_string()),
-            Tok::Open { name, attrs, empty: false } if local(name) == "body" => {
+            Tok::Open { name, empty: false, .. } if local(name) == "body" => {
                 // Nothing of interest until the pictures at the end.
-                let _ = (name, attrs);
-                lx.skip_element("body");
+                lx.raw_until_close(name);
             }
             Tok::Open { name, attrs, empty: false } if local(name) == "binary" => {
                 let id = attr(attrs, "id").unwrap_or_default().into_owned();

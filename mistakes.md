@@ -18,3 +18,6 @@ Read this before trying a new approach. Each entry says what was tried, why it w
 - **`panic = "abort"`.** Third party PDF text code can panic on odd files. Release builds must unwind so one bad file shows a message instead of closing the app.
 - **ffmpeg drawtext without `fontfile`.** Crashes on this PC because there is no fontconfig. Pass a font file when making test pictures.
 - **Opening a PDF on a temporary thread.** `Windows.Data.Pdf` keeps working but draws every page blank, with no error, after the thread that opened the document exits. Keeping COM alive on other threads does not help. Each PDF now owns a thread for its whole life.
+- **Assuming long paragraphs made Chinese slow.** Splitting them changed nothing for the slow page. Timing each stage showed the cost was ClearType overflowing Direct2D's glyph cache (6.2 ms a frame, 0.48 ms in grayscale). Measure the stage before writing the fix. The splitting stayed because it does help paragraphs beyond 2,400 characters.
+- **`PdfPage.RenderToStreamAsync`.** About 120 ms a page, because it encodes a 64-bit picture file that then has to be decoded. `IPdfRendererNative` draws the same page in about 15 ms.
+- **Dynamic C runtime.** The default Rust build needs `VCRUNTIME140.dll`, which a fresh Windows install may lack. `.cargo/config.toml` links it statically.

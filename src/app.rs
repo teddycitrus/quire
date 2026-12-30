@@ -153,6 +153,8 @@ pub struct App {
     pub integrated: bool,
     /// Seconds until unsaved changes are written.
     save_in: Option<f32>,
+    /// Seconds the oldest unsaved change has been waiting.
+    unsaved: Option<f32>,
     save_settings: bool,
     /// The page being left, for the slide between pages.
     pub slide: Option<(f32, i32)>,
@@ -262,6 +264,7 @@ impl App {
             menu_hit: 0,
             integrated: crate::shell::integrated(),
             save_in: None,
+            unsaved: None,
             save_settings: false,
             slide: None,
             wake,
@@ -399,7 +402,7 @@ impl App {
             rec.marks.iter_mut().for_each(|m| m.pos = (m.pos as f64 * k) as u32);
         }
         rec = Book { pos: rec.pos, marks: rec.marks, done: rec.done, opened: now(), ..fresh };
-        self.store.save_book(&rec);
+        self.store.save_book_soon(&rec);
         self.set_tint(l.doc.res.pdf().is_some());
         let doc = Arc::new(l.doc);
         self.later.push(Later::Title(format!("{} - Quire", rec.title)));
@@ -439,20 +442,37 @@ impl App {
 
     // ---- saving ----
 
+    /// Save soon, once things settle down. Constant movement still saves now and then.
     fn touch(&mut self) {
-        self.save_in.get_or_insert(1.5);
+        self.save_in = Some(1.5);
+        self.unsaved.get_or_insert(0.0);
     }
 
+    fn record(&mut self) -> Option<Book> {
+        (self.save_in, self.unsaved) = (None, None);
+        let b = self.book.as_mut()?;
+        b.rec.pos = b.view.anchor;
+        b.rec.done = b.view.progress();
+        Some(b.rec.clone())
+    }
+
+    /// Save and wait for the disk. For closing a book or the app.
     pub fn save_now(&mut self) {
-        self.save_in = None;
-        if let Some(b) = &mut self.book {
-            b.rec.pos = b.view.anchor;
-            b.rec.done = b.view.progress();
-            let r = b.rec.clone();
+        if let Some(r) = self.record() {
             self.store.save_book(&r);
         }
         if std::mem::take(&mut self.save_settings) {
             self.store.save_settings();
+        }
+    }
+
+    /// Save in the background while reading goes on.
+    fn save_soon(&mut self) {
+        if let Some(r) = self.record() {
+            self.store.save_book_soon(&r);
+        }
+        if std::mem::take(&mut self.save_settings) {
+            self.store.save_settings_soon();
         }
     }
 
@@ -632,7 +652,7 @@ impl App {
                 self.toast("Bookmark added");
             }
         }
-        self.save_now();
+        self.save_soon();
     }
 
     pub fn toast(&mut self, s: impl Into<String>) {
@@ -1030,8 +1050,16 @@ impl App {
         if let Some(s) = self.save_in {
             t = t.min(s.max(0.01));
         }
-        if self.auto.as_ref().is_some_and(|a| !a.paused) {
-            t = t.min(0.012);
+        if let Some(a) = self.auto.as_ref().filter(|a| !a.paused) {
+            // Exactly when the text has moved far enough to look different.
+            let speed = self.store.settings.wpm * 6.0 / 60.0 * a.rate;
+            t = t.min(if self.book.as_ref().is_some_and(|b| b.view.look.paged) {
+                a.left.clamp(0.02, 5.0)
+            } else if speed > 0.0 {
+                ((0.25 / self.g.scale - a.carry) / speed).clamp(0.004, 0.1)
+            } else {
+                0.01
+            });
         }
         if let Some(s) = self.speech.next_change() {
             t = t.min(s);
@@ -1047,8 +1075,10 @@ impl App {
         self.idle += dt;
         if let Some(s) = &mut self.save_in {
             *s -= dt;
-            if *s <= 0.0 {
-                self.save_now();
+            let waited = self.unsaved.get_or_insert(0.0);
+            *waited += dt;
+            if *s <= 0.0 || *waited > 20.0 {
+                self.save_soon();
             }
         }
         if let Some(t) = &mut self.toast {
@@ -1184,13 +1214,28 @@ fn fold(c: u16) -> u16 {
     }
 }
 
+/// `fold` for every UTF-16 unit, computed once. Only the parts of the table that a
+/// book's alphabet uses are ever read.
+fn folds() -> &'static [u16; 0x1_0000] {
+    static TABLE: std::sync::OnceLock<Box<[u16; 0x1_0000]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(fold).collect::<Vec<_>>().try_into().unwrap())
+}
+
 pub fn find_all(text: &[u16], q: &str, limit: usize) -> Vec<(u32, u32)> {
+    let table = folds();
+    let fold = |c: u16| table[c as usize];
     let q: Vec<u16> = q.trim().encode_utf16().map(fold).collect();
     let mut out = Vec::new();
     let Some((&first, rest)) = q.split_first() else { return out };
     let mut i = 0;
-    while i + q.len() <= text.len() {
-        if fold(text[i]) == first && rest.iter().zip(&text[i + 1..]).all(|(a, b)| *a == fold(*b)) {
+    let end = (text.len() + 1).saturating_sub(q.len());
+    while i < end {
+        // Most positions fail on the first letter, so get through those quickly.
+        match text[i..end].iter().position(|c| fold(*c) == first) {
+            Some(n) => i += n,
+            None => break,
+        }
+        if rest.iter().zip(&text[i + 1..]).all(|(a, b)| *a == fold(*b)) {
             out.push((i as u32, (i + q.len()) as u32));
             if out.len() >= limit {
                 break;

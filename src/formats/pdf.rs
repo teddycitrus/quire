@@ -3,14 +3,18 @@
 
 use super::{Error, Result};
 use crate::doc::*;
-use crate::gfx::{self, Pixels};
+use crate::geom::rgb;
+use crate::gfx::{self, Canvas, Pixels};
 use pdf_extract::{Document, MediaBox, OutputDev, OutputError, Transform};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
 use windows::Data::Pdf::*;
 use windows::Storage::Streams::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::WinRT::Pdf::{IPdfRendererNative, PDF_RENDER_PARAMS};
 use windows::Win32::System::WinRT::*;
 use windows::core::*;
 
@@ -18,7 +22,7 @@ pub const AS_TEXT: &str = "PDF text";
 
 enum Ask {
     Size(u32, Sender<(f32, f32)>),
-    Render(u32, u32, u32, Sender<Option<Vec<u8>>>),
+    Render(u32, u32, u32, Sender<Option<Pixels>>),
 }
 
 /// An open PDF. Windows renders blank pages, without any error, once the thread that
@@ -31,6 +35,35 @@ pub struct Pdf {
 fn open(p: &Path) -> windows::core::Result<PdfDocument> {
     let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(p), 0)? };
     PdfDocument::LoadFromStreamAsync(&s)?.join()
+}
+
+/// Draws pages directly with Direct2D. Several times faster than the public API, which
+/// goes through an encoded picture file.
+struct Fast {
+    canvas: Canvas,
+    pdf: IPdfRendererNative,
+}
+
+impl Fast {
+    fn new() -> Option<Fast> {
+        let canvas = Canvas::new()?;
+        unsafe {
+            // Looked up here so the PDF library is not loaded until a PDF is opened.
+            let m = LoadLibraryExW(w!("windows.data.pdf.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let create: unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT = std::mem::transmute(GetProcAddress(m, s!("PdfCreateRenderer"))?);
+            let mut out = std::ptr::null_mut();
+            create(canvas.device.as_raw(), &mut out).ok().ok()?;
+            Some(Fast { pdf: IPdfRendererNative::from_raw(out), canvas })
+        }
+    }
+    fn render(&self, doc: &PdfDocument, i: u32, w: u32, h: u32) -> Option<Pixels> {
+        let page = doc.GetPage(i).ok()?;
+        let white = rgb(0xFFFFFF);
+        self.canvas.draw(w, h, Some(white), |dc| unsafe {
+            let p = PDF_RENDER_PARAMS { DestinationWidth: w, DestinationHeight: h, BackgroundColor: D2D_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, IgnoreHighContrast: 1, ..Default::default() };
+            self.pdf.RenderPageToDeviceContext(&page, dc, Some(&p))
+        })
+    }
 }
 
 fn render(doc: &PdfDocument, i: u32, w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
@@ -69,6 +102,7 @@ impl Pdf {
                     return;
                 }
             };
+            let mut fast = None;
             // Ends when the document is dropped and the channel closes.
             for a in asked {
                 match a {
@@ -76,7 +110,9 @@ impl Pdf {
                         let _ = to.send(doc.GetPage(i).and_then(|p| p.Size()).map_or((600.0, 800.0), |s| (s.Width.max(1.0), s.Height.max(1.0))));
                     }
                     Ask::Render(i, w, h, to) => {
-                        let _ = to.send(render(&doc, i, w, h).ok());
+                        let f = fast.get_or_insert_with(Fast::new);
+                        let p = f.as_ref().and_then(|f| f.render(&doc, i, w, h));
+                        let _ = to.send(p.or_else(|| gfx::decode(&render(&doc, i, w, h).ok()?, |_, _| (w, h))));
                     }
                 }
             }
@@ -98,8 +134,7 @@ impl Pdf {
     pub fn render(&self, i: u32, w: u32, h: u32) -> Option<Pixels> {
         let (to, back) = channel();
         self.ask.lock().unwrap().send(Ask::Render(i, w, h, to)).ok()?;
-        // Decoding happens on the caller's thread so the next page can start right away.
-        gfx::decode(&back.recv().ok()??, |_, _| (w, h))
+        back.recv().ok()?
     }
 }
 

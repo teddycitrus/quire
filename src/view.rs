@@ -10,7 +10,7 @@ use crate::look::{Look, Palette};
 use crate::pics::Pics;
 use crate::text::{Body, Laid, Typesetter};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::hash::Map;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -68,7 +68,7 @@ pub struct View {
     /// Scroll in fractions of a pixel, for slow automatic movement.
     pub smooth: bool,
     ts: RefCell<Typesetter>,
-    cache: HashMap<u32, Rc<Laid>>,
+    cache: Map<u32, Rc<Laid>>,
     tick: u32,
     pub area: Rect,
     pub col: f32,
@@ -85,7 +85,7 @@ pub struct View {
     pub anchor: u32,
     pub frags: Vec<Frag>,
     dirty: bool,
-    sizes: RefCell<HashMap<u32, (f32, f32)>>,
+    sizes: RefCell<Map<u32, (f32, f32)>>,
     pub pan: f32,
     hits: Vec<DWRITE_HIT_TEST_METRICS>,
 }
@@ -102,7 +102,7 @@ impl View {
             scale: g.scale,
             smooth: false,
             ts: RefCell::new(ts),
-            cache: HashMap::new(),
+            cache: Map::default(),
             tick: 0,
             area: rect(0.0, 0.0, 800.0, 600.0),
             col: 600.0,
@@ -649,9 +649,8 @@ impl View {
             return h;
         }
         let (x, y) = (p.0 - f.x, (p.1 - f.origin()).clamp(f.laid.lines[f.l0] + 0.5, f.laid.lines[f.l1] - 0.5));
-        let parts = f.laid.parts();
-        let Some(part) = parts.iter().rev().find(|q| q.x <= x).or(parts.first()) else { return h };
-        let (pos, trailing, inside) = part.hit(x - part.x, y);
+        let Some(part) = f.laid.part_at(x, y) else { return h };
+        let (pos, trailing, inside) = part.hit(x - part.x, y - part.y);
         let real = inside && p.1 >= f.y && p.1 < f.bottom();
         h.on_text = real;
         h.pos = if trailing { self.next_char(pos).min(part.end) } else { pos };
@@ -696,14 +695,15 @@ impl View {
         }
         let o = f.origin();
         let clip = (f.laid.lines[f.l0] - 0.5, f.laid.lines[f.l1] + 0.5);
-        for p in f.laid.parts() {
+        for p in f.laid.parts().iter().filter(|p| a < p.end && b > p.start) {
             p.rects(a, b, &mut self.hits);
             for m in &self.hits {
+                let top = p.y + m.top;
                 // Line breaks report as slivers with no width.
-                if m.top < clip.0 || m.top + m.height > clip.1 + 1.0 || m.width < 1.5 {
+                if top < clip.0 || top + m.height > clip.1 + 1.0 || m.width < 1.5 {
                     continue;
                 }
-                let r = rect(f.x + p.x + m.left, o + m.top, m.width, m.height);
+                let r = rect(f.x + p.x + m.left, o + top, m.width, m.height);
                 if under {
                     g.fill(rect(r.x, r.bottom() - (r.h * 0.12).max(2.0), r.w, (r.h * 0.07).max(2.0)), c);
                 } else {
@@ -718,6 +718,7 @@ impl View {
     pub fn draw(&mut self, g: &Gfx, pal: &Palette, pics: &mut Pics, m: &Marks, smooth: bool) {
         self.compose();
         let em = self.look.size;
+        g.compact_text(self.doc.dense);
         g.clip(self.area);
         for i in 0..self.frags.len() {
             if let Some(r) = m.sentence {
@@ -774,8 +775,15 @@ impl View {
                     }
                     let pre = if blk.kind == Kind::Pre { (em * 0.75).round() } else { 0.0 };
                     let row = if blk.kind == Kind::Row { (em * 0.35).round() } else { 0.0 };
+                    let stack = parts.len() > 1 && blk.kind != Kind::Row;
                     for p in parts.iter() {
-                        let (x, y) = (f.x + p.x, o + pre + row);
+                        let (x, y) = (f.x + p.x, o + pre + row + p.y);
+                        if stack {
+                            if y > self.area.bottom() || y + p.h < self.area.y {
+                                continue;
+                            }
+                            g.clip(rect(self.area.x, y, self.area.w, p.h));
+                        }
                         if smooth {
                             g.text_smooth(&p.layout, x, y, pal.ink);
                         } else {
@@ -800,6 +808,9 @@ impl View {
                                 }
                             }
                         }
+                        if stack {
+                            g.unclip();
+                        }
                     }
                     if let Some((l, w)) = &f.laid.marker
                         && f.l0 == 0
@@ -822,6 +833,7 @@ impl View {
             }
         }
         g.unclip();
+        g.compact_text(false);
         self.prefetch(g, pics);
     }
 

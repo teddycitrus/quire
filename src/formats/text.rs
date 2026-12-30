@@ -4,12 +4,13 @@ use super::epub::{base64, data_uri, inline_svg};
 use super::{Error, Result};
 use crate::css::Sheet;
 use crate::doc::*;
+use crate::hash::{Map, Set};
 use crate::html::{self, Context, resolve};
 use crate::xml::{Lexer, Tok, attr};
 use crate::{enc, file::Source};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Pictures that sit next to the document on disk.
 struct Folder {
@@ -61,7 +62,16 @@ pub fn file(s: String, path: Option<&Path>, format: &'static str) -> Doc {
         })
         .collect();
     let mut b = Builder::default();
-    let has = |k: &str| local_file(&dir, k).is_some_and(|p| p.is_file());
+    // Pages can hold hundreds of pictures. Listing their folder once is much cheaper than
+    // asking the disk about each.
+    let seen: Mutex<Map<PathBuf, Set<std::ffi::OsString>>> = Mutex::default();
+    let has = |k: &str| {
+        let Some(p) = local_file(&dir, k) else { return false };
+        let (Some(d), Some(n)) = (p.parent(), p.file_name()) else { return false };
+        let mut seen = seen.lock().unwrap();
+        let list = seen.entry(d.to_path_buf()).or_insert_with(|| std::fs::read_dir(d).map_or(Set::default(), |r| r.flatten().map(|e| e.file_name().to_ascii_lowercase()).collect()));
+        list.contains(&n.to_ascii_lowercase())
+    };
     html::parse(&s, &Context { sheets: &css, has: Some(&has), ..Context::plain("") }, &mut b);
     let mut a = Assembly::new(format, vec![b]);
     let keys = std::mem::take(&mut a.image_keys);

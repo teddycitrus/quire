@@ -35,6 +35,9 @@ struct Queue {
     ready: Condvar,
 }
 
+/// Epoch, picture, size and result.
+type Finished = (u64, u32, u32, u32, Done);
+
 struct Slot {
     bmp: Option<ID2D1Bitmap1>,
     w: u32,
@@ -45,7 +48,10 @@ struct Slot {
 
 pub struct Pics {
     queue: Arc<Queue>,
-    rx: Receiver<(u64, u32, u32, u32, Done)>,
+    rx: Receiver<Finished>,
+    tx: Sender<Finished>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    started: bool,
     have: HashMap<u32, Slot>,
     pending: HashSet<(u32, u32, u32)>,
     epoch: u64,
@@ -91,11 +97,18 @@ fn run(j: &Job) -> Done {
 }
 
 impl Pics {
-    pub fn new(wake: impl Fn() + Send + Clone + 'static) -> Pics {
-        let queue: Arc<Queue> = Arc::default();
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Pics {
         let (tx, rx) = channel();
+        Pics { queue: Arc::default(), rx, tx, wake: Arc::new(wake), started: false, have: HashMap::new(), pending: HashSet::new(), epoch: 0, clock: 0, bytes: 0, tint: None }
+    }
+
+    /// Most novels have no pictures beyond the cover, so threads wait until the first one.
+    fn start(&mut self) {
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
         for _ in 0..2 {
-            let (q, tx, wake): (_, Sender<_>, _) = (queue.clone(), tx.clone(), wake.clone());
+            let (q, tx, wake) = (self.queue.clone(), self.tx.clone(), self.wake.clone());
             let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || {
                 // The system PDF and picture codecs both need COM on this thread.
                 unsafe {
@@ -123,7 +136,6 @@ impl Pics {
                 }
             });
         }
-        Pics { queue, rx, have: HashMap::new(), pending: HashSet::new(), epoch: 0, clock: 0, bytes: 0, tint: None }
     }
 
     /// Drop everything, for a new book, new colours or a lost device.
@@ -185,6 +197,7 @@ impl Pics {
             }
         }
         if self.pending.insert((index, w, h)) {
+            self.start();
             let mut g = self.queue.jobs.lock().unwrap();
             // Forget work for pictures that were scrolled past before it started.
             while g.0.len() > 6 {

@@ -4,15 +4,15 @@
 use crate::geom::*;
 use crate::gfx::Gfx;
 use crate::look::Palette;
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use crate::hash::{Fast, Map};
+use std::hash::{Hash, Hasher};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
 pub type Id = u64;
 
 pub fn id(s: impl Hash) -> Id {
-    let mut h = DefaultHasher::new();
+    let mut h = Fast::default();
     s.hash(&mut h);
     h.finish() | 1
 }
@@ -122,7 +122,7 @@ pub struct Input {
 
 pub struct Ui {
     dw: IDWriteFactory3,
-    fonts: HashMap<Font, IDWriteTextFormat>,
+    fonts: Map<Font, IDWriteTextFormat>,
     pub p: Palette,
     pub input: Input,
     pub edits: Vec<Edit>,
@@ -139,11 +139,11 @@ pub struct Ui {
     activate: bool,
     nudge: f32,
     pub field: Field,
-    anims: HashMap<Id, (f32, u32)>,
+    anims: Map<Id, (f32, u32)>,
     pub dt: f32,
     /// Something is still animating.
     pub moving: bool,
-    cache: HashMap<Id, Cached>,
+    cache: Map<Id, Cached>,
     frame: u32,
     pub cursor: Cursor,
     /// While set, widgets outside this rectangle ignore the mouse.
@@ -155,7 +155,7 @@ pub struct Ui {
     tip_time: f32,
     /// Set when the tooltip's owner was drawn this frame.
     tip_live: bool,
-    pub scrolls: HashMap<Id, f32>,
+    pub scrolls: Map<Id, f32>,
     drag_from: (f32, f32),
     pub animate: bool,
 }
@@ -170,7 +170,7 @@ impl Ui {
         let body = segoe(dw);
         let icons = if has("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
         let serif = if has("Sitka Heading") { "Sitka Heading" } else { "Georgia" };
-        let mut fonts = HashMap::new();
+        let mut fonts = Map::default();
         for (f, fam, size, weight) in [
             (Font::Body, body, 14.0, 400),
             (Font::Strong, body, 14.0, 600),
@@ -201,10 +201,10 @@ impl Ui {
             activate: false,
             nudge: 0.0,
             field: Field::default(),
-            anims: HashMap::new(),
+            anims: Map::default(),
             dt: 0.0,
             moving: false,
-            cache: HashMap::new(),
+            cache: Map::default(),
             frame: 0,
             cursor: Cursor::Arrow,
             modal: None,
@@ -213,7 +213,7 @@ impl Ui {
             tip: None,
             tip_time: 0.0,
             tip_live: false,
-            scrolls: HashMap::new(),
+            scrolls: Map::default(),
             drag_from: (0.0, 0.0),
             animate: true,
         })

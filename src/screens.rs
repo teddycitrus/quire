@@ -496,7 +496,7 @@ impl App {
         let right = if d.is_paged() {
             format!("Page {} of {}", d.block_at(anchor) + 1, d.blocks.len())
         } else {
-            let end = cur.and_then(|i| d.toc.iter().map(|t| t.pos).filter(|p| *p > d.toc[i].pos && *p > anchor).min()).unwrap_or(d.len());
+            let end = d.toc.iter().map(|t| t.pos).filter(|p| *p > anchor && cur.is_none_or(|i| *p > d.toc[i].pos)).min().unwrap_or(d.len());
             let min = end.saturating_sub(last.min(end)) as f32 / 6.0 / 230.0;
             let left = if min < 1.0 { "less than a minute".into() } else { format!("{min:.0} min") };
             if t >= 1.0 { pct(t) } else { format!("{}   {left} left in chapter", pct(t)) }

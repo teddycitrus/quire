@@ -13,6 +13,9 @@ use windows::core::*;
 pub struct Part {
     pub layout: IDWriteTextLayout,
     pub x: f32,
+    /// Position and height inside the block. Long paragraphs are stacks of parts.
+    pub y: f32,
+    pub h: f32,
     pub w: f32,
     /// Document range.
     pub start: u32,
@@ -69,6 +72,9 @@ impl Part {
     }
 }
 
+/// Paragraphs beyond twice this many UTF-16 units are split for drawing.
+const CHUNK: u32 = 1200;
+
 pub enum Body {
     Text(Box<[Part]>),
     Picture { image: u32, w: f32, h: f32, x: f32 },
@@ -98,6 +104,11 @@ impl Laid {
             _ => &[],
         }
     }
+    /// The table cell or stretch of text under a point.
+    pub fn part_at(&self, x: f32, y: f32) -> Option<&Part> {
+        self.parts().iter().rev().find(|p| p.x <= x && p.y <= y).or(self.parts().iter().rev().find(|p| p.y <= y)).or(self.parts().first())
+    }
+
     /// Line containing a document position.
     pub fn line_of(&self, pos: u32) -> usize {
         let Some(p) = self.parts().iter().rev().find(|p| p.start <= pos).or(self.parts().first()) else { return 0 };
@@ -106,19 +117,19 @@ impl Laid {
         unsafe {
             let _ = p.layout.HitTestTextPosition(p.to_layout(pos), false, &mut x, &mut y, &mut m);
         }
-        self.line_at(m.top + m.height / 2.0)
+        self.line_at(p.y + m.top + m.height / 2.0)
     }
     pub fn line_at(&self, y: f32) -> usize {
         self.lines.partition_point(|t| *t <= y).saturating_sub(1).min(self.line_count() - 1)
     }
     /// First document position on a line.
     pub fn line_start(&self, l: usize) -> Option<u32> {
-        let p = self.parts().first()?;
         if l == 0 {
-            return Some(p.start);
+            return Some(self.parts().first()?.start);
         }
         let y = (self.lines[l] + self.lines[l + 1]) / 2.0;
-        Some(p.hit(0.0, y).0)
+        let p = self.part_at(0.0, y)?;
+        Some(p.hit(0.0, y - p.y).0)
     }
 }
 
@@ -311,7 +322,7 @@ impl Typesetter {
             }
         }
         let text: &[u16] = if self.text.is_empty() { src } else { &self.text };
-        let mut part = unsafe { Part { layout: self.dw.CreateTextLayout(text, &self.format, w.max(8.0), 1e7)?, x, w, start, end, shy: shy.into(), pics: Box::default(), dashes: None } };
+        let mut part = unsafe { Part { layout: self.dw.CreateTextLayout(text, &self.format, w.max(8.0), 1e7)?, x, y: 0.0, h: f32::MAX, w, start, end, shy: shy.into(), pics: Box::default(), dashes: None } };
         let l = &part.layout;
         let mut pics: Vec<(u32, u32, f32, f32)> = Vec::new();
         unsafe {
@@ -591,7 +602,20 @@ impl Typesetter {
                     inset += pad;
                 }
                 let w = (col - inset - right - pad).max(em * 4.0);
-                if let Ok(p) = self.part(d, look, i, b.start, b.end, inset, w, indent, false, pic) {
+                if b.end - b.start > CHUNK * 2
+                    && let Ok((parts, mut tops)) = self.long(d, look, i, inset, w, indent, pic)
+                {
+                    if pad > 0.0 {
+                        tops.iter_mut().skip(1).for_each(|v| *v += pad);
+                        *tops.last_mut().unwrap() += pad;
+                    }
+                    laid.h = *tops.last().unwrap();
+                    laid.lines = tops.into();
+                    if b.data != NONE && b.kind == Kind::Para {
+                        laid.marker = self.marker(d, look, &b);
+                    }
+                    laid.body = Body::Text(parts.into());
+                } else if let Ok(p) = self.part(d, look, i, b.start, b.end, inset, w, indent, false, pic) {
                     let mut tops = line_tops(&p.layout);
                     if pad > 0.0 {
                         tops.iter_mut().skip(1).for_each(|v| *v += pad);
@@ -611,6 +635,48 @@ impl Typesetter {
         }
         laid.lines = Box::new([0.0, laid.h]);
         laid
+    }
+
+    /// A very long paragraph as a stack of shorter layouts, so that only the visible ones
+    /// have to be drawn. Each is cut at the start of its last line, which the next one
+    /// lays out again in full, so the result is identical to a single layout.
+    #[allow(clippy::too_many_arguments)]
+    fn long(&mut self, d: &Doc, look: &Look, i: usize, x: f32, w: f32, indent: f32, pic: &dyn Fn(u32) -> (f32, f32)) -> Result<(Vec<Part>, Vec<f32>)> {
+        let b = d.blocks[i];
+        let mut parts = Vec::with_capacity(((b.end - b.start) / CHUNK) as usize + 1);
+        let mut tops = vec![0.0];
+        let (mut at, mut y) = (b.start, 0.0);
+        while at < b.end {
+            let mut end = at.saturating_add(CHUNK).min(b.end);
+            // Never cut a surrogate pair.
+            if end < b.end && (0xDC00..0xE000).contains(&d.text[end as usize]) {
+                end += 1;
+            }
+            let mut p = self.part(d, look, i, at, end, x, w, if at == b.start { indent } else { 0.0 }, false, pic)?;
+            p.y = y;
+            let mut cut = None;
+            with_lines(&p.layout, |lines| {
+                let keep = if end == b.end || lines.len() < 2 { lines.len() } else { lines.len() - 1 };
+                for l in &lines[..keep] {
+                    y += l.height.max(1.0);
+                    tops.push(y);
+                }
+                if keep < lines.len() {
+                    cut = Some(lines[..keep].iter().map(|l| l.length).sum::<u32>());
+                }
+            });
+            if let Some(c) = cut {
+                p.end = p.to_doc(c);
+            }
+            p.h = y - p.y;
+            if let Some((_, at)) = &mut p.dashes {
+                let h = p.h;
+                *at = at.iter().filter(|d| d.1 < h - 1.0).copied().collect();
+            }
+            at = p.end.max(at + 1);
+            parts.push(p);
+        }
+        Ok((parts, tops))
     }
 
     fn marker(&self, d: &Doc, look: &Look, b: &Block) -> Option<(IDWriteTextLayout, f32)> {

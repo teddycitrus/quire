@@ -179,25 +179,54 @@ pub fn data_uri(d: &str) -> Option<Vec<u8>> {
     if head.contains("base64") { Some(base64(body.as_bytes())) } else { Some(html::percent(body).into_bytes()) }
 }
 
+static SIXBIT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i = 0;
+    while i < 64 {
+        t[set[i] as usize] = i as u8;
+        i += 1;
+    }
+    (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
+    t
+};
+
+/// Tolerates line breaks and either alphabet. Stops at padding.
 pub fn base64(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len() / 4 * 3);
-    let (mut acc, mut bits) = (0u32, 0);
-    for &c in b {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        acc = acc << 6 | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
+    let mut out = Vec::with_capacity(b.len() / 4 * 3 + 3);
+    let mut i = 0;
+    let (mut acc, mut n) = (0u32, 0);
+    while i < b.len() {
+        // Whole groups between line breaks take the short way.
+        while n == 0 && i + 4 <= b.len() {
+            let v = [SIXBIT[b[i] as usize], SIXBIT[b[i + 1] as usize], SIXBIT[b[i + 2] as usize], SIXBIT[b[i + 3] as usize]];
+            if (v[0] | v[1] | v[2] | v[3]) & 0xC0 != 0 {
+                break;
+            }
+            let w = (v[0] as u32) << 18 | (v[1] as u32) << 12 | (v[2] as u32) << 6 | v[3] as u32;
+            out.extend_from_slice(&[(w >> 16) as u8, (w >> 8) as u8, w as u8]);
+            i += 4;
         }
+        let Some(&c) = b.get(i) else { break };
+        i += 1;
+        if c == b'=' {
+            break;
+        }
+        let v = SIXBIT[c as usize];
+        if v == 0xFF {
+            continue;
+        }
+        acc = acc << 6 | v as u32;
+        n += 1;
+        if n == 4 {
+            out.extend_from_slice(&[(acc >> 16) as u8, (acc >> 8) as u8, acc as u8]);
+            (acc, n) = (0, 0);
+        }
+    }
+    match n {
+        2 => out.push((acc >> 4) as u8),
+        3 => out.extend_from_slice(&[(acc >> 10) as u8, (acc >> 2) as u8]),
+        _ => {}
     }
     out
 }
@@ -337,5 +366,17 @@ pub fn read_ncx(src: &str, base: &str, a: &mut Assembly) {
             Tok::Open { name, .. } if local(name) == "pageList" => break,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64;
+    #[test]
+    fn base64_variants() {
+        for (e, d) in [("aGVsbG8gd29ybGQ=", "hello world"), ("aGVs\r\nbG8g\nd29y bGQ", "hello world"), ("aGk=", "hi"), ("", ""), ("YQ==junk", "a")] {
+            assert_eq!(base64(e.as_bytes()), d.as_bytes(), "{e}");
+        }
+        assert_eq!(base64(b"-_-_"), base64(b"+/+/"));
     }
 }

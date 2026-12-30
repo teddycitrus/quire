@@ -1,7 +1,7 @@
 //! Minimal zip reader. Entries are inflated one at a time, from any thread.
 
 use crate::file::{Source, u16le, u32le};
-use std::collections::HashMap;
+use crate::hash::Map;
 
 const MAX_ENTRY: u64 = 1 << 30;
 
@@ -17,13 +17,13 @@ pub struct Entry {
 pub struct Zip {
     src: Source,
     pub entries: Vec<Entry>,
-    index: HashMap<String, u32>,
+    index: Map<String, u32>,
 }
 
 impl Zip {
     pub fn open(src: Source) -> Option<Zip> {
         let entries = central(&src).filter(|e| !e.is_empty()).or_else(|| scan(&src))?;
-        let mut index = HashMap::with_capacity(entries.len());
+        let mut index = Map::with_capacity_and_hasher(entries.len(), Default::default());
         for (i, e) in entries.iter().enumerate() {
             index.insert(e.name.to_ascii_lowercase(), i as u32);
         }
