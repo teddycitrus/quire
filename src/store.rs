@@ -73,6 +73,8 @@ pub struct Book {
     /// Seconds since 1970.
     pub opened: f64,
     pub marks: Vec<Bookmark>,
+    /// A PDF shown as flowing text instead of pages.
+    pub as_text: bool,
 }
 
 pub struct Store {
@@ -131,6 +133,7 @@ fn book(j: &Json) -> Option<Book> {
         done: n("done") as f32,
         opened: n("opened"),
         marks: j.get("bookmarks").arr().iter().map(|m| Bookmark { pos: m.get("position").num().unwrap_or(0.0) as u32, text: m.get("text").str().unwrap_or("").into() }).collect(),
+        as_text: j.get("as-text").bool().unwrap_or(false),
     })
 }
 
@@ -145,6 +148,7 @@ fn book_json(b: &Book) -> Json {
         ("length", b.len.into()),
         ("done", b.done.into()),
         ("opened", b.opened.into()),
+        ("as-text", b.as_text.into()),
         ("bookmarks", b.marks.iter().map(|m| obj([("position", m.pos.into()), ("text", m.text.as_str().into())])).collect::<Vec<_>>().into()),
     ])
 }

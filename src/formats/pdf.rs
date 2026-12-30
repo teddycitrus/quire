@@ -6,58 +6,100 @@ use crate::doc::*;
 use crate::gfx::{self, Pixels};
 use pdf_extract::{Document, MediaBox, OutputDev, OutputError, Transform};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc::{Sender, channel};
 use windows::Data::Pdf::*;
 use windows::Storage::Streams::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::WinRT::*;
 use windows::core::*;
 
+pub const AS_TEXT: &str = "PDF text";
+
+enum Ask {
+    Size(u32, Sender<(f32, f32)>),
+    Render(u32, u32, u32, Sender<Option<Vec<u8>>>),
+}
+
+/// An open PDF. Windows renders blank pages, without any error, once the thread that
+/// opened a document has ended, so every document gets a thread that lives as long as it.
 pub struct Pdf {
-    doc: PdfDocument,
+    ask: Mutex<Sender<Ask>>,
     pub pages: u32,
 }
 
-// SAFETY: PdfDocument is an agile WinRT object.
-unsafe impl Send for Pdf {}
-unsafe impl Sync for Pdf {}
+fn open(p: &Path) -> windows::core::Result<PdfDocument> {
+    let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(p), 0)? };
+    PdfDocument::LoadFromStreamAsync(&s)?.join()
+}
+
+fn render(doc: &PdfDocument, i: u32, w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
+    let page = doc.GetPage(i)?;
+    let o = PdfPageRenderOptions::new()?;
+    o.SetDestinationWidth(w)?;
+    o.SetDestinationHeight(h)?;
+    // An uncompressed bitmap skips a needless round of PNG encoding.
+    o.SetBitmapEncoderId(GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433782))?;
+    let out = InMemoryRandomAccessStream::new()?;
+    page.RenderWithOptionsToStreamAsync(&out, &o)?.join()?;
+    let n = out.Size()? as u32;
+    let r = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
+    r.LoadAsync(n)?.join()?;
+    let mut b = vec![0u8; n as usize];
+    r.ReadBytes(&mut b)?;
+    Ok(b)
+}
 
 impl Pdf {
     fn open(p: &Path) -> Result<Pdf> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let (ask, asked) = channel::<Ask>();
+        let (ready, opened) = channel();
+        let path = p.to_path_buf();
+        std::thread::Builder::new().name("pdf".into()).spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let doc = match open(&path).and_then(|d| Ok((d.PageCount()?, d))) {
+                Ok((n, d)) => {
+                    let _ = ready.send(Ok(n));
+                    d
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e.code()));
+                    return;
+                }
+            };
+            // Ends when the document is dropped and the channel closes.
+            for a in asked {
+                match a {
+                    Ask::Size(i, to) => {
+                        let _ = to.send(doc.GetPage(i).and_then(|p| p.Size()).map_or((600.0, 800.0), |s| (s.Width.max(1.0), s.Height.max(1.0))));
+                    }
+                    Ask::Render(i, w, h, to) => {
+                        let _ = to.send(render(&doc, i, w, h).ok());
+                    }
+                }
+            }
+        })?;
+        match opened.recv() {
+            Ok(Ok(pages)) => Ok(Pdf { ask: Mutex::new(ask), pages }),
+            // The system reports a missing password as "wrong password".
+            Ok(Err(HRESULT(e))) if e as u32 == 0x8007_052B => Err(Error::Drm("password")),
+            _ => Err(Error::Damaged("Windows cannot read this PDF")),
         }
-        let run = || -> windows::core::Result<Pdf> {
-            let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(p), 0)? };
-            let doc = PdfDocument::LoadFromStreamAsync(&s)?.join()?;
-            let pages = doc.PageCount()?;
-            Ok(Pdf { doc, pages })
-        };
-        // The system reports a missing password as "wrong password".
-        run().map_err(|e| if e.code() == HRESULT(0x8007_052Bu32 as i32) { Error::Drm("password") } else { Error::Damaged("Windows cannot read this PDF") })
     }
 
     pub fn size(&self, i: u32) -> (f32, f32) {
-        self.doc.GetPage(i).and_then(|p| p.Size()).map_or((600.0, 800.0), |s| (s.Width.max(1.0), s.Height.max(1.0)))
+        let (to, back) = channel();
+        let _ = self.ask.lock().unwrap().send(Ask::Size(i, to));
+        back.recv().unwrap_or((600.0, 800.0))
     }
 
     pub fn render(&self, i: u32, w: u32, h: u32) -> Option<Pixels> {
-        let run = || -> windows::core::Result<Vec<u8>> {
-            let page = self.doc.GetPage(i)?;
-            let o = PdfPageRenderOptions::new()?;
-            o.SetDestinationWidth(w)?;
-            o.SetDestinationHeight(h)?;
-            // An uncompressed bitmap skips a needless round of PNG encoding.
-            o.SetBitmapEncoderId(GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433782))?;
-            let out = InMemoryRandomAccessStream::new()?;
-            page.RenderWithOptionsToStreamAsync(&out, &o)?.join()?;
-            let n = out.Size()? as u32;
-            let r = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
-            r.LoadAsync(n)?.join()?;
-            let mut b = vec![0u8; n as usize];
-            r.ReadBytes(&mut b)?;
-            Ok(b)
-        };
-        gfx::decode(&run().ok()?, |_, _| (w, h))
+        let (to, back) = channel();
+        self.ask.lock().unwrap().send(Ask::Render(i, w, h, to)).ok()?;
+        // Decoding happens on the caller's thread so the next page can start right away.
+        gfx::decode(&back.recv().ok()??, |_, _| (w, h))
     }
 }
 
@@ -252,7 +294,7 @@ pub fn text(path: &Path) -> Result<Doc> {
     if b.text.len() < 20 {
         return Err(Error::Damaged("it is made of scanned pages, so it has no text to read"));
     }
-    let mut a = Assembly::new("PDF text", vec![b]);
+    let mut a = Assembly::new(AS_TEXT, vec![b]);
     (a.doc.title, a.doc.author) = meta(&d);
     a.doc.toc = outline(&d).into_iter().filter_map(|t| Some(Toc { pos: *starts.get(t.pos as usize)?, ..t })).collect();
     a.doc.toc.dedup_by(|b, a| a.pos == b.pos && a.depth == b.depth);

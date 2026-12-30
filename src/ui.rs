@@ -153,6 +153,8 @@ pub struct Ui {
     clip: Vec<Rect>,
     tip: Option<(Id, String, Rect)>,
     tip_time: f32,
+    /// Set when the tooltip's owner was drawn this frame.
+    tip_live: bool,
     pub scrolls: HashMap<Id, f32>,
     drag_from: (f32, f32),
     pub animate: bool,
@@ -210,6 +212,7 @@ impl Ui {
             clip: Vec::new(),
             tip: None,
             tip_time: 0.0,
+            tip_live: false,
             scrolls: HashMap::new(),
             drag_from: (0.0, 0.0),
             animate: true,
@@ -425,14 +428,18 @@ impl Ui {
                 self.tip_time = 0.0;
             }
             self.tip = Some((i, s.into(), r));
+            self.tip_live = true;
         } else if self.tip.as_ref().is_some_and(|t| t.0 == i) {
             self.tip = None;
         }
     }
 
     fn tooltip(&mut self, g: &Gfx) {
-        let Some((_, s, r)) = self.tip.clone() else { return };
-        if !r.has(self.input.at) || self.input.down {
+        let Some((_, s, r)) = self.tip.clone() else {
+            self.tip_live = false;
+            return;
+        };
+        if !std::mem::take(&mut self.tip_live) || self.input.down {
             self.tip = None;
             return;
         }

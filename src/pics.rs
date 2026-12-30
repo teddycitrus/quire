@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 /// Upper limit for decoded pictures kept around.
 const BUDGET: usize = 96 << 20;
@@ -96,6 +97,10 @@ impl Pics {
         for _ in 0..2 {
             let (q, tx, wake): (_, Sender<_>, _) = (queue.clone(), tx.clone(), wake.clone());
             let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || {
+                // The system PDF and picture codecs both need COM on this thread.
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
                 loop {
                     let job = {
                         let mut g = q.jobs.lock().unwrap();

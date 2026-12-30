@@ -397,7 +397,8 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         });
         let early = files.first().filter(|_| files.len() == 1).cloned();
         let covers = store.dirs.cache.join("covers");
-        let book = early.map(|p| (p.clone(), std::thread::spawn(move || std::panic::catch_unwind(|| load(&p, &covers)))));
+        let as_text = early.as_ref().is_some_and(|p| store.books.iter().any(|b| b.as_text && b.path == p.to_string_lossy()));
+        let book = early.map(|p| (p.clone(), std::thread::spawn(move || std::panic::catch_unwind(|| load(&p, &covers, as_text)))));
         let g = dev.join().map_err(|_| Error::from(E_FAIL))??.0;
         let mut app = App::new(g, store, wake)?;
         if let Some((p, t)) = book {

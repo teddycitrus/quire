@@ -82,6 +82,13 @@ pub struct Loaded {
     pub path: PathBuf,
 }
 
+/// What to do once a PDF has been turned into text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum After {
+    Listen,
+    Find,
+}
+
 pub struct Session {
     pub view: View,
     pub rec: Book,
@@ -112,6 +119,7 @@ pub struct App {
     pub pics: Pics,
     pub book: Option<Session>,
     pub loading: Option<PathBuf>,
+    after: Option<After>,
     load_rx: Option<Receiver<Result<Loaded, formats::Error>>>,
     import_rx: Option<Receiver<Vec<Book>>>,
     pub importing: bool,
@@ -178,8 +186,8 @@ fn thumbnail(doc: &Doc, to: &Path) {
     let _ = gfx::encode_jpeg(&px, &to.to_string_lossy());
 }
 
-pub fn load(path: &Path, covers: &Path) -> Result<Loaded, formats::Error> {
-    let doc = formats::open(path, false)?;
+pub fn load(path: &Path, covers: &Path, as_text: bool) -> Result<Loaded, formats::Error> {
+    let doc = formats::open(path, as_text)?;
     let id = fingerprint(path).unwrap_or_default();
     let cover = covers.join(format!("{id}.jpg"));
     if !cover.exists() {
@@ -223,6 +231,7 @@ impl App {
             pics: Pics::new(move || w()),
             book: None,
             loading: None,
+            after: None,
             load_rx: None,
             import_rx: None,
             importing: false,
@@ -264,6 +273,22 @@ impl App {
     // ---- opening ----
 
     pub fn open(&mut self, path: PathBuf) {
+        // Reopen a PDF the way it was last read.
+        let p = path.to_string_lossy();
+        let as_text = self.store.books.iter().any(|b| b.as_text && b.path == p);
+        self.open_as(path, as_text);
+    }
+
+    /// Switch the open PDF between its pages and flowing text.
+    pub fn show_as_text(&mut self, on: bool, after: Option<After>) {
+        let Some(b) = &self.book else { return };
+        let path = b.path.clone();
+        self.save_now();
+        self.after = after;
+        self.open_as(path, on);
+    }
+
+    fn open_as(&mut self, path: PathBuf, as_text: bool) {
         self.notice = None;
         let (tx, rx) = channel();
         let covers = self.store.dirs.cache.join("covers");
@@ -272,7 +297,7 @@ impl App {
         self.load_rx = Some(rx);
         std::thread::spawn(move || {
             // A malformed file must never take the app down with it.
-            let r = std::panic::catch_unwind(|| load(&path, &covers)).unwrap_or(Err(formats::Error::Damaged("its contents make no sense")));
+            let r = std::panic::catch_unwind(|| load(&path, &covers, as_text)).unwrap_or(Err(formats::Error::Damaged("its contents make no sense")));
             let _ = tx.send(r);
             wake();
         });
@@ -293,7 +318,7 @@ impl App {
             let mut files = Vec::new();
             expand(paths, &mut files, 0);
             for batch in files.chunks(16) {
-                let books = formats::epub::parallel(batch.len(), |i| std::panic::catch_unwind(|| load(&batch[i], &covers)).ok()?.ok().map(|l| new_record(&l)));
+                let books = formats::epub::parallel(batch.len(), |i| std::panic::catch_unwind(|| load(&batch[i], &covers, false)).ok()?.ok().map(|l| new_record(&l)));
                 if tx.send(books.into_iter().flatten().collect()).is_err() {
                     return;
                 }
@@ -308,8 +333,21 @@ impl App {
     /// Result of a load that ran before the app existed.
     pub fn loaded(&mut self, r: Result<Loaded, formats::Error>) {
         match r {
-            Ok(l) => self.opened(l),
-            Err(e) => self.notice = Some(e.to_string()),
+            Ok(l) => {
+                let after = self.after.take();
+                let panel = self.panel;
+                self.opened(l);
+                match after {
+                    Some(After::Listen) => self.listen(),
+                    Some(After::Find) => self.act(Action::Find),
+                    None if panel == Panel::Text => self.panel = panel,
+                    None => {}
+                }
+            }
+            Err(e) => {
+                self.after = None;
+                self.notice = Some(e.to_string());
+            }
         }
         self.dirty = true;
     }
@@ -451,7 +489,7 @@ impl App {
         let (w, h) = self.g.size();
         // The transport bar gets its own space instead of covering the last lines.
         let dock = if self.speech.active() || self.auto.is_some() { DOCK } else { 0.0 };
-        if self.full {
+        if self.full && self.side == Side::None && self.panel == Panel::None {
             return rect(0.0, 0.0, w, h - dock);
         }
         let mut r = rect(0.0, TOP, w, (h - TOP - BOTTOM - dock).max(40.0));
@@ -500,7 +538,7 @@ impl App {
                 self.history.remove(0);
             }
         }
-        b.view.goto(pos);
+        if pos == u32::MAX { b.view.goto_end() } else { b.view.goto(pos) }
         self.moved();
     }
 
@@ -694,6 +732,8 @@ impl App {
                 }
             }
             Action::Contents => self.side = if self.side == Side::Contents { Side::None } else { Side::Contents },
+            // Pages of a PDF are pictures. Searching and reading aloud need the words.
+            Action::Find if self.is_pdf_pages() => self.show_as_text(true, Some(After::Find)),
             Action::Find => {
                 self.side = Side::Find;
                 self.ui.focus = id("find");
@@ -766,9 +806,16 @@ impl App {
         }
     }
 
+    pub fn is_pdf_pages(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| b.view.doc.res.pdf().is_some())
+    }
+
     pub fn listen(&mut self) {
         if self.speech.active() {
             return self.speech.toggle();
+        }
+        if self.is_pdf_pages() {
+            return self.show_as_text(true, Some(After::Listen));
         }
         let Some(b) = &mut self.book else { return };
         b.view.compose();

@@ -499,7 +499,7 @@ impl App {
             let end = cur.and_then(|i| d.toc.iter().map(|t| t.pos).filter(|p| *p > d.toc[i].pos && *p > anchor).min()).unwrap_or(d.len());
             let min = end.saturating_sub(last.min(end)) as f32 / 6.0 / 230.0;
             let left = if min < 1.0 { "less than a minute".into() } else { format!("{min:.0} min") };
-            format!("{}   {left} left in chapter", pct(t))
+            if t >= 1.0 { pct(t) } else { format!("{}   {left} left in chapter", pct(t)) }
         };
         let rw = self.ui.label_right(&self.g, line, &right, Font::Small, p.muted);
         if let Some(i) = cur {
@@ -933,6 +933,13 @@ impl App {
             }
             if clicked {
                 self.open_fonts(b);
+            }
+        }
+        let text = self.book.as_ref().is_some_and(|b| b.view.doc.format == crate::formats::pdf::AS_TEXT);
+        if pdf || text {
+            let c = row(44.0);
+            if let Some(i) = self.ui.segments(&self.g, id("pdf-as"), rect(c.x, c.y, c.w, 34.0), &["Original pages", "Text only"], text as usize) {
+                self.show_as_text(i == 1, None);
             }
         }
         if fixed {

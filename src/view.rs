@@ -273,6 +273,27 @@ impl View {
         self.dirty = true;
     }
 
+    /// Show the last screenful, full rather than ending in a nearly empty page.
+    pub fn goto_end(&mut self) {
+        self.goto(u32::MAX);
+        if self.look.paged && self.n() > 0 {
+            let mut p = At { block: self.n() - 1, line: 0 };
+            p.line = self.laid(p.block).line_count() as u32;
+            for _ in 0..self.cols {
+                if p == At::default() {
+                    break;
+                }
+                p = self.column_before(p);
+            }
+            if self.fixed() && self.cols == 2 {
+                p.block &= !1;
+            }
+            self.page = p;
+        }
+        self.compose();
+        self.anchor = self.first_visible();
+    }
+
     pub fn pan_changed(&mut self) {
         self.dirty = true;
     }
