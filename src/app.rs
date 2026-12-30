@@ -124,6 +124,8 @@ pub struct App {
     pub auto: Option<Auto>,
     pub speech: Speech,
     pub find: Find,
+    /// An API key being typed. Never stored here for longer than that.
+    pub key_text: String,
     pub sel: Option<(u32, u32)>,
     pub drag: Option<(u32, u32)>,
     pub dragged: bool,
@@ -152,6 +154,8 @@ pub struct App {
 
 pub const TOP: f32 = 48.0;
 pub const BOTTOM: f32 = 46.0;
+/// Height of the strip that holds the listening and auto-scroll controls.
+pub const DOCK: f32 = 64.0;
 pub const SIDE_W: f32 = 320.0;
 pub const PANEL_W: f32 = 340.0;
 
@@ -231,6 +235,7 @@ impl App {
             auto: None,
             speech,
             find: Find::default(),
+            key_text: String::new(),
             sel: None,
             drag: None,
             dragged: false,
@@ -444,10 +449,12 @@ impl App {
 
     pub fn page_area(&self) -> Rect {
         let (w, h) = self.g.size();
+        // The transport bar gets its own space instead of covering the last lines.
+        let dock = if self.speech.active() || self.auto.is_some() { DOCK } else { 0.0 };
         if self.full {
-            return rect(0.0, 0.0, w, h);
+            return rect(0.0, 0.0, w, h - dock);
         }
-        let mut r = rect(0.0, TOP, w, (h - TOP - BOTTOM).max(40.0));
+        let mut r = rect(0.0, TOP, w, (h - TOP - BOTTOM - dock).max(40.0));
         // Side panels push the page over when there is room, and cover it otherwise.
         if self.side != Side::None && r.w - SIDE_W >= 420.0 {
             r.take_left(SIDE_W);

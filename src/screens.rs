@@ -5,6 +5,7 @@ use crate::doc::*;
 use crate::geom::*;
 use crate::keys::*;
 use crate::look::*;
+use crate::store::Voice;
 use crate::ui::*;
 use crate::view::Marks;
 
@@ -79,12 +80,12 @@ impl App {
         if self.store.books.is_empty() && self.loading.is_none() && !self.importing {
             let y = h * 0.36;
             let full = rect(main.x, y - 60.0, main.w, 48.0);
-            self.ui.label_center(&self.g, full, "Open a book to start reading", if main.w > 560.0 { Font::Heading } else { Font::Title }, p.ink);
+            self.ui.label_center(&self.g, full, "Drop a book here", if main.w > 560.0 { Font::Heading } else { Font::Title }, p.ink);
             if self.ui.primary(&self.g, id("open"), rect(main.cx() - 80.0, y + 14.0, 160.0, 42.0), "Open a book") {
                 self.later.push(Later::OpenDialog);
             }
             let note = rect(main.cx() - 210.0f32.min(main.w / 2.0 - 16.0), y + 78.0, 420.0f32.min(main.w - 32.0), 60.0);
-            let t = self.ui.text_with("You can also drop files or folders here. EPUB, MOBI, AZW3, FB2, PDF, comics, Word, RTF, HTML, Markdown and plain text all work.", Font::Body, note.w, None, 0);
+            let t = self.ui.text_with("EPUB, MOBI, AZW3, FB2, PDF, comics, Word, RTF, HTML, Markdown and plain text all work. Drop a folder to add every book in it.", Font::Body, note.w, None, 0);
             unsafe {
                 let _ = t.l.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER);
             }
@@ -213,7 +214,6 @@ impl App {
 
     fn reader(&mut self) {
         let (w, h) = self.g.size();
-        let p = self.pal;
         let area = self.page_area();
         let near_edge = self.ui.input.at.1 >= 0.0 && (self.ui.input.at.1 < 60.0 || self.ui.input.at.1 > h - 60.0);
         let open = self.panel != Panel::None || self.side != Side::None;
@@ -226,7 +226,7 @@ impl App {
         let mut cover = vec![side, panel, dock];
         if bars {
             cover.push(rect(0.0, 0.0, w, TOP));
-            cover.push(rect(0.0, h - BOTTOM, w, BOTTOM));
+            cover.push(rect(area.x, h - BOTTOM, area.w, BOTTOM));
         }
         self.ui.covered = cover;
         self.page(area);
@@ -234,12 +234,11 @@ impl App {
 
         if bars {
             self.top_bar(w);
-            self.bottom_bar(w, h);
+            self.bottom_bar(rect(area.x, h - BOTTOM, area.w, BOTTOM));
         }
         self.dock(dock);
         self.left_side(side);
         self.right_panel(panel);
-        let _ = p;
     }
 
     fn page(&mut self, area: Rect) {
@@ -247,6 +246,8 @@ impl App {
         let auto = self.auto.as_ref().is_some_and(|a| !a.paused);
         let slide = self.slide;
         let Some(b) = &mut self.book else { return };
+        b.view.smooth = auto;
+        b.view.set_scale(self.g.scale);
         b.view.set_area(area);
         b.view.compose();
         let (a, z) = (b.view.first_visible(), b.view.last_visible());
@@ -446,12 +447,11 @@ impl App {
         }
     }
 
-    fn bottom_bar(&mut self, w: f32, h: f32) {
+    fn bottom_bar(&mut self, bar: Rect) {
         let p = self.pal;
-        let bar = rect(0.0, h - BOTTOM, w, BOTTOM);
         self.g.fill(bar, p.page);
         let cur = self.toc_index();
-        let track = rect(24.0, bar.y + 2.0, w - 48.0, 16.0);
+        let track = rect(bar.x + 24.0, bar.y + 2.0, bar.w - 48.0, 16.0);
         let k = id("scrub");
         let (hot, _, _) = self.ui.click(k, track);
         let held = self.ui.active() == k;
@@ -485,12 +485,12 @@ impl App {
             let pos = (at * len) as u32;
             let s = if d.is_paged() { format!("Page {}", d.block_at(pos) + 1) } else { d.toc_at(pos).map_or(pct(at), |i| format!("{}  {}", d.toc[i].title, pct(at))) };
             let t = self.ui.text(&s, Font::Small, 360.0);
-            let x = (self.ui.input.at.0 - t.w / 2.0 - 9.0).clamp(6.0, (w - t.w - 24.0).max(6.0));
+            let x = (self.ui.input.at.0 - t.w / 2.0 - 9.0).min(bar.right() - t.w - 24.0).max(bar.x + 6.0);
             let r = rect(self.g.snap(x), track.y - t.h - 16.0, t.w + 18.0, t.h + 10.0);
             self.g.fill_round(r, 5.0, p.ink);
             self.g.text(&t.l, r.x + 9.0, r.y + 5.0, p.page);
         }
-        let line = rect(24.0, bar.y + 18.0, w - 48.0, 22.0);
+        let line = rect(bar.x + 24.0, bar.y + 18.0, bar.w - 48.0, 22.0);
         let d = b.view.doc.clone();
         let (anchor, last) = (b.view.anchor, b.view.last_visible());
         let right = if d.is_paged() {
@@ -518,7 +518,7 @@ impl App {
             return Rect::default();
         };
         let w = f32::min(w, area.w - 16.0);
-        rect((area.cx() - w / 2.0).round(), area.bottom() - 68.0, w, 52.0)
+        rect((area.cx() - w / 2.0).round(), area.bottom() + 6.0, w, 52.0)
     }
 
     fn dock(&mut self, r: Rect) {
@@ -526,7 +526,6 @@ impl App {
             return;
         }
         let p = self.pal;
-        self.g.fill_round(rect(r.x, r.y + 2.0, r.w, r.h), 12.0, rgb(0).alpha(0.12));
         self.g.fill_round(r, 12.0, p.panel);
         self.g.stroke_round(r, 12.0, p.page.mix(p.ink, 0.22), self.g.hair().max(1.0));
         let mut c = r.inset(8.0, 7.0);
@@ -1181,7 +1180,133 @@ impl App {
     }
 
     fn listen_panel(&mut self, r: Rect, y: &mut f32) {
-        let _ = (r, y);
+        use crate::speech::{ELEVEN, NATURAL, WINDOWS, eleven, natural};
+        use std::sync::atomic::Ordering::Relaxed;
+        self.speech.open_panel();
+        let p = self.pal;
+        let mut row = |h: f32| {
+            let c = rect(r.x, *y, r.w, h);
+            *y += h;
+            c
+        };
+        let c = row(54.0);
+        let rate = self.store.settings.rate;
+        if let Some(v) = self.ui.slider(&self.g, id("panel-rate"), c, "Speed", &format!("{rate:.1}x"), rate, 0.5, 3.0, 0.1) {
+            self.set_rate((v * 10.0).round() / 10.0);
+        }
+        let chosen = self.store.settings.voice.clone();
+        let mut pick: Option<Voice> = None;
+        let mut voice = |a: &mut App, c: Rect, engine: &str, vid: &str, name: &str, note: &str| {
+            let on = chosen.as_ref().is_some_and(|v| v.engine == engine && v.id == vid);
+            if a.ui.row(&a.g, id(("voice", engine, vid)), rect(c.x - 8.0, c.y, c.w + 16.0, c.h), on) {
+                pick = Some(Voice { engine: engine.into(), id: vid.into(), name: name.into() });
+            }
+            let w = if note.is_empty() { 0.0 } else { a.ui.label_right(&a.g, c, note, Font::Small, p.muted) };
+            a.ui.label(&a.g, rect(c.x + 4.0, c.y, c.w - w - 12.0, c.h), name, if on { Font::Strong } else { Font::Body }, if on { p.accent } else { p.ink });
+        };
+
+        let c = row(38.0);
+        self.ui.label(&self.g, c, "Natural voices", Font::Strong, p.ink);
+        let task = self.speech.install.clone();
+        if self.speech.installed {
+            for (n, name) in natural::VOICES {
+                let c = row(34.0);
+                voice(self, c, NATURAL, &n.to_string(), name, "");
+            }
+            row(6.0);
+            let c = row(40.0);
+            if self.ui.outline(&self.g, id("remove-natural"), rect(c.x, c.y, c.w, 34.0), "Remove natural voices") {
+                self.speech.uninstall();
+                self.dirty = true;
+            }
+        } else if task.running.load(Relaxed) {
+            let v = task.progress.load(Relaxed) as f32 / 1000.0;
+            let c = row(26.0);
+            self.ui.label(&self.g, c, if v >= 0.97 { "Unpacking..." } else { "Downloading..." }, Font::Body, p.muted);
+            self.ui.label_right(&self.g, c, &pct(v), Font::Body, p.muted);
+            let c = row(16.0);
+            self.g.fill_round(rect(c.x, c.y + 4.0, c.w, 4.0), 2.0, p.page.mix(p.ink, 0.18));
+            self.g.fill_round(rect(c.x, c.y + 4.0, (c.w * v).max(4.0), 4.0), 2.0, p.accent);
+            let c = row(42.0);
+            if self.ui.outline(&self.g, id("cancel-natural"), rect(c.x, c.y + 4.0, c.w, 34.0), "Cancel") {
+                task.cancel.store(true, Relaxed);
+            }
+        } else {
+            let c = row(24.0);
+            self.ui.label(&self.g, c, "They run on this PC, offline and free.", Font::Small, p.muted);
+            let c = row(46.0);
+            if self.ui.primary(&self.g, id("get-natural"), rect(c.x, c.y + 4.0, c.w, 36.0), &format!("Download ({} MB)", natural::DOWNLOAD_MB)) {
+                self.speech.install();
+                self.dirty = true;
+            }
+        }
+
+        row(10.0);
+        let c = row(38.0);
+        self.ui.label(&self.g, c, "Windows voices", Font::Strong, p.ink);
+        for v in self.speech.windows.clone() {
+            let c = row(34.0);
+            voice(self, c, WINDOWS, &v.id, &v.name, &v.lang);
+        }
+
+        row(10.0);
+        let c = row(38.0);
+        self.ui.label(&self.g, c, "ElevenLabs", Font::Strong, p.ink);
+        if !self.speech.has_key {
+            let c = row(42.0);
+            let mut k = std::mem::take(&mut self.key_text);
+            self.ui.field(&self.g, id("key"), rect(c.x, c.y, c.w - 74.0, 34.0), &mut k, "API key", true);
+            let enter = self.ui.focus == id("key") && self.ui.edits.contains(&Edit::Enter);
+            let save = self.ui.outline(&self.g, id("save-key"), rect(c.right() - 66.0, c.y, 66.0, 34.0), "Save");
+            if (enter || save) && !k.trim().is_empty() {
+                if eleven::set_key(&k) {
+                    k.clear();
+                    self.speech.load_eleven();
+                } else {
+                    self.toast("The key could not be saved");
+                }
+                self.dirty = true;
+            }
+            self.key_text = k;
+        } else {
+            let cur = eleven::model(&self.store.settings.eleven_model);
+            let sel = eleven::MODELS.iter().position(|m| m.id == cur.id).unwrap_or(0);
+            let c = row(42.0);
+            if let Some(i) = self.ui.segments(&self.g, id("eleven-model"), rect(c.x, c.y, c.w, 34.0), &eleven::MODELS.each_ref().map(|m| m.label), sel) {
+                self.store.settings.eleven_model = eleven::MODELS[i].id.into();
+                self.settings_changed();
+            }
+            if let Some(b) = &self.book {
+                let left = self.speech.chars_left(b.view.anchor) as f32 / 1000.0 * cur.price;
+                let c = row(26.0);
+                self.ui.label(&self.g, c, &format!("About ${left:.2} for the rest of this book"), Font::Small, p.muted);
+            }
+            if self.speech.loading_eleven() {
+                let c = row(30.0);
+                self.ui.label(&self.g, c, "Loading voices...", Font::Body, p.muted);
+            }
+            for (vid, name) in self.speech.eleven.clone() {
+                let c = row(34.0);
+                voice(self, c, ELEVEN, &vid, &name, "");
+            }
+            row(6.0);
+            let c = row(40.0);
+            if self.ui.outline(&self.g, id("forget-key"), rect(c.x, c.y, c.w, 34.0), "Forget key") {
+                eleven::forget_key();
+                self.speech.load_eleven();
+                self.dirty = true;
+            }
+        }
+        if let Some(v) = pick {
+            self.store.settings.voice = Some(v.clone());
+            self.settings_changed();
+            if let Some((a, _)) = self.speech.sentence() {
+                // Carry on from the same sentence in the new voice.
+                self.speech.start(a, &self.store.settings);
+            } else {
+                self.speech.preview(v, &self.store.settings);
+            }
+        }
     }
 
     // ---- messages ----
@@ -1209,7 +1334,7 @@ impl App {
         if let Some((s, left)) = self.toast.clone() {
             let t = self.ui.text(&s, Font::Body, w - 60.0);
             let a = (left * 5.0).clamp(0.0, 1.0);
-            let up = if self.dock_rect(self.page_area()).w > 0.0 { 76.0 } else { 0.0 };
+            let up = if self.dock_rect(self.page_area()).w > 0.0 { DOCK } else { 0.0 };
             let r = rect(((w - t.w) / 2.0 - 18.0).round(), h - BOTTOM - 52.0 - up, t.w + 36.0, 38.0);
             self.g.fill_round(r, 19.0, p.ink.alpha(a));
             self.g.text(&t.l, r.x + 18.0, self.g.snap(r.y + (r.h - t.h) / 2.0), p.page.alpha(a));

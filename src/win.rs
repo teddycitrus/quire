@@ -2,7 +2,6 @@
 //! into it.
 
 use crate::app::*;
-use crate::geom::*;
 use crate::gfx::{self, Gfx};
 use crate::keys::Combo;
 use crate::shell;
@@ -450,9 +449,6 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                 with(|a| a.tick(dt.min(5.0)));
             }
         }
-        APP.set(None);
-        let _ = PM_NOREMOVE;
-        let _: Rect = Rect::default();
-        Ok(())
+        shell::quit()
     }
 }

@@ -13,6 +13,7 @@ pub mod hyphen;
 pub mod json;
 pub mod keys;
 pub mod look;
+pub mod net;
 pub mod pics;
 pub mod screens;
 pub mod shell;

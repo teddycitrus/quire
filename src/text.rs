@@ -197,6 +197,8 @@ pub struct Typesetter {
     pub link: ID2D1SolidColorBrush,
     pub hyphens: Option<Rc<Hyphenator>>,
     text: Vec<u16>,
+    /// Device pixels per DIP.
+    scale: f32,
     dash: Option<(u8, IDWriteTextLayout)>,
 }
 
@@ -236,7 +238,7 @@ fn is_rtl(t: &[u16]) -> bool {
 }
 
 impl Typesetter {
-    pub fn new(dw: &IDWriteFactory3, look: &Look, link: ID2D1SolidColorBrush, lang: &str) -> Result<Typesetter> {
+    pub fn new(dw: &IDWriteFactory3, look: &Look, link: ID2D1SolidColorBrush, lang: &str, scale: f32) -> Result<Typesetter> {
         let family = HSTRING::from(look.font.as_str());
         let (family, (ascent, descent, line_gap)) = match family_metrics(dw, &family) {
             Some(m) => (family, m),
@@ -246,7 +248,12 @@ impl Typesetter {
         let format = unsafe { dw.CreateTextFormat(&family, None, DWRITE_FONT_WEIGHT(look.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, look.size, &locale)? };
         let mono = HSTRING::from(if has_font(dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" });
         let hyphens = if look.hyphenate { Hyphenator::for_language(lang) } else { None };
-        Ok(Typesetter { dw: dw.clone(), format, mono, ascent, descent, line_gap, link, hyphens, text: Vec::new(), dash: None })
+        Ok(Typesetter { dw: dw.clone(), format, mono, ascent, descent, line_gap, link, hyphens, text: Vec::new(), scale, dash: None })
+    }
+
+    /// Whole device pixels, so lines keep even gaps while scrolling.
+    fn snap(&self, v: f32) -> f32 {
+        (v * self.scale).round() / self.scale
     }
 
     /// Lay out `start..end` of block `i` in a column `w` wide.
@@ -394,7 +401,7 @@ impl Typesetter {
                 let k = (ratio / (self.ascent + self.descent + self.line_gap)).max(1.0);
                 l.cast::<IDWriteTextLayout3>()?.SetLineSpacing(&DWRITE_LINE_SPACING { method: DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, height: k, baseline: k, ..Default::default() })?;
             } else {
-                let lh = (size * ratio).round();
+                let lh = self.snap(size * ratio);
                 l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, (lh - (self.ascent + self.descent) * size) / 2.0 + self.ascent * size)?;
             }
         }
@@ -408,7 +415,7 @@ impl Typesetter {
     fn dashes(&mut self, p: &Part, size: f32, scale: u8, look: &Look) -> Option<(IDWriteTextLayout, Box<[(f32, f32)]>)> {
         let mut out = Vec::new();
         let (mut at, mut y, mut k) = (0u32, 0.0, 0usize);
-        let lh = (size * look.line).round();
+        let lh = self.snap(size * look.line);
         let base = (lh - (self.ascent + self.descent) * size) / 2.0 + self.ascent * size;
         with_lines(&p.layout, |lines| {
             for l in &lines[..lines.len() - 1] {
@@ -471,6 +478,14 @@ impl Typesetter {
 
     /// Lay out block `i` for a column of width `col` on a page `page_h` tall.
     pub fn block(&mut self, d: &Doc, look: &Look, i: usize, col: f32, page_h: f32, pic: &dyn Fn(u32) -> (f32, f32)) -> Laid {
+        let mut l = self.measure(d, look, i, col, page_h, pic);
+        l.gap = self.snap(l.gap);
+        l.h = self.snap(l.h);
+        l.lines.iter_mut().for_each(|t| *t = self.snap(*t));
+        l
+    }
+
+    fn measure(&mut self, d: &Doc, look: &Look, i: usize, col: f32, page_h: f32, pic: &dyn Fn(u32) -> (f32, f32)) -> Laid {
         let b = d.blocks[i];
         let em = look.size;
         let prev = i.checked_sub(1).map(|p| d.blocks[p]);
@@ -603,7 +618,7 @@ impl Typesetter {
             let t: Vec<u16> = d.markers.get(b.data as usize)?.encode_utf16().collect();
             let l = self.dw.CreateTextLayout(&t, &self.format, 1000.0, 1000.0).ok()?;
             let size = look.size * b.scale as f32 / SCALE_ONE as f32;
-            let lh = (size * look.line).round();
+            let lh = self.snap(size * look.line);
             l.SetFontSize(size, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }).ok()?;
             l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, (lh - (self.ascent + self.descent) * size) / 2.0 + self.ascent * size).ok()?;
             let mut m = DWRITE_TEXT_METRICS::default();

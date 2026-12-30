@@ -244,3 +244,13 @@ pub fn fatal(s: &str) {
         MessageBoxW(None, &HSTRING::from(s), w!("Quire"), MB_OK | MB_ICONERROR);
     }
 }
+
+/// End the process at once. Everything is saved by the time this is called, and an
+/// orderly exit would unload the speech runtime while it may still be computing.
+pub fn quit() -> ! {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}

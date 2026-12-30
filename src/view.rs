@@ -64,6 +64,9 @@ pub struct View {
     pub doc: Arc<Doc>,
     pub look: Look,
     dw: IDWriteFactory3,
+    scale: f32,
+    /// Scroll in fractions of a pixel, for slow automatic movement.
+    pub smooth: bool,
     ts: RefCell<Typesetter>,
     cache: HashMap<u32, Rc<Laid>>,
     tick: u32,
@@ -91,11 +94,13 @@ pub const MAX_PAGE_W: f32 = 920.0;
 
 impl View {
     pub fn new(doc: Arc<Doc>, look: Look, g: &Gfx, pal: &Palette) -> windows::core::Result<View> {
-        let ts = Typesetter::new(&g.dw, &look, g.new_brush(pal.accent)?, &doc.lang)?;
+        let ts = Typesetter::new(&g.dw, &look, g.new_brush(pal.accent)?, &doc.lang, g.scale)?;
         Ok(View {
             doc,
             look,
             dw: g.dw.clone(),
+            scale: g.scale,
+            smooth: false,
             ts: RefCell::new(ts),
             cache: HashMap::new(),
             tick: 0,
@@ -135,7 +140,7 @@ impl View {
         let link = self.ts.borrow().link.clone();
         unsafe { link.SetColor(&pal.accent.f()) };
         if self.look.reflows(look) {
-            if let Ok(ts) = Typesetter::new(&self.dw, look, link, &self.doc.lang) {
+            if let Ok(ts) = Typesetter::new(&self.dw, look, link, &self.doc.lang, self.scale) {
                 self.ts = RefCell::new(ts);
             }
             self.look = look.clone();
@@ -143,6 +148,19 @@ impl View {
             self.measure();
         } else {
             self.look = look.clone();
+        }
+    }
+
+    /// The window moved to a monitor with a different scale.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale != self.scale {
+            self.scale = scale;
+            let link = self.ts.borrow().link.clone();
+            if let Ok(ts) = Typesetter::new(&self.dw, &self.look, link, &self.doc.lang, scale) {
+                self.ts = RefCell::new(ts);
+            }
+            self.col = 0.0;
+            self.measure();
         }
     }
 
@@ -223,9 +241,9 @@ impl View {
         if self.fixed() {
             if b == 0 { 12.0 } else { l.gap }
         } else if b == 0 {
-            em * 2.0
+            (em * 2.0).round()
         } else if self.breaks(b) {
-            l.gap + em * 3.0
+            l.gap + (em * 3.0).round()
         } else {
             l.gap
         }
@@ -489,7 +507,9 @@ impl View {
             self.pan = self.pan.clamp(0.0, (wide - a.w + 16.0).max(0.0));
             let x = a.x + ((a.w - self.col) / 2.0).round();
             let x = if wide > a.w { a.x + 8.0 - self.pan + (wide - self.col) / 2.0 } else { x };
-            let mut y = a.y - off;
+            // The fraction stays in `top`, so slow scrolling still adds up.
+            let shown = if self.smooth { off } else { (off * self.scale).round() / self.scale };
+            let mut y = a.y - shown;
             while y < a.bottom() && b < self.n() {
                 let laid = self.laid(b);
                 y += self.gap(b, &laid);
@@ -658,7 +678,8 @@ impl View {
         for p in f.laid.parts() {
             p.rects(a, b, &mut self.hits);
             for m in &self.hits {
-                if m.top < clip.0 || m.top + m.height > clip.1 + 1.0 {
+                // Line breaks report as slivers with no width.
+                if m.top < clip.0 || m.top + m.height > clip.1 + 1.0 || m.width < 1.5 {
                     continue;
                 }
                 let r = rect(f.x + p.x + m.left, o + m.top, m.width, m.height);

@@ -41,6 +41,8 @@ pub struct Settings {
     pub wpm: f32,
     pub voice: Option<Voice>,
     pub rate: f32,
+    /// Which ElevenLabs model to pay for.
+    pub eleven_model: String,
     pub animate: bool,
     /// Physical pixels: x, y, width, height, and whether maximised.
     pub window: Option<(i32, i32, i32, i32, bool)>,
@@ -48,7 +50,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { look: Look::default(), keys: Keymap::default(), wpm: 220.0, voice: None, rate: 1.0, animate: true, window: None }
+        Settings { look: Look::default(), keys: Keymap::default(), wpm: 220.0, voice: None, rate: 1.0, eleven_model: String::new(), animate: true, window: None }
     }
 }
 
@@ -194,6 +196,7 @@ fn settings(j: &Json) -> Settings {
         wpm: f(j, "words-per-minute", d.wpm, 40.0, 1200.0),
         voice: v.get("engine").str().map(|e| Voice { engine: e.into(), id: v.get("id").str().unwrap_or("").into(), name: v.get("name").str().unwrap_or("").into() }),
         rate: f(j, "speech-rate", d.rate, 0.5, 3.0),
+        eleven_model: j.get("elevenlabs-model").str().unwrap_or("").into(),
         animate: b(j, "animate", d.animate),
         window: (w.len() == 5 && w[2] > 100.0 && w[3] > 100.0).then(|| (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32, w[4] != 0.0)),
     }
@@ -236,6 +239,7 @@ fn settings_json(s: &Settings) -> Json {
         ("words-per-minute", s.wpm.into()),
         ("voice", s.voice.as_ref().map_or(Json::Null, |v| obj([("engine", v.engine.as_str().into()), ("id", v.id.as_str().into()), ("name", v.name.as_str().into())]))),
         ("speech-rate", s.rate.into()),
+        ("elevenlabs-model", s.eleven_model.as_str().into()),
         ("animate", s.animate.into()),
         ("window", s.window.map_or(Json::Null, |w| [w.0 as f64, w.1 as f64, w.2 as f64, w.3 as f64, w.4 as u8 as f64].map(Json::Num).to_vec().into())),
     ])

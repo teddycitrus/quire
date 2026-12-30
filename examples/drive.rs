@@ -160,4 +160,5 @@ fn main() {
             _ => panic!("unknown command {c}"),
         }
     }
+    quire::shell::quit()
 }
