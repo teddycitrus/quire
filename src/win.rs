@@ -413,7 +413,21 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         run_later(h);
         // Draw before showing so the window never flashes white.
         draw(h, false);
-        let _ = ShowWindow(h, if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        // Automated tests keep the window behind whatever the user is doing.
+        let quiet = std::env::var_os("QUIRE_BACKGROUND").is_some();
+        if quiet {
+            let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let _ = ShowWindow(
+            h,
+            if quiet {
+                SW_SHOWNOACTIVATE
+            } else if max {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
         let _ = UpdateWindow(h);
 
         let mut msg = MSG::default();
