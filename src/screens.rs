@@ -1,0 +1,1218 @@
+//! Everything the app draws around the page.
+
+use crate::app::*;
+use crate::doc::*;
+use crate::geom::*;
+use crate::keys::*;
+use crate::look::*;
+use crate::ui::*;
+use crate::view::Marks;
+
+/// Faces that suit long reading, best first. Only installed ones are offered.
+const READING: [&str; 14] = [
+    "Sitka Text",
+    "Georgia",
+    "Cambria",
+    "Constantia",
+    "Palatino Linotype",
+    "Book Antiqua",
+    "Garamond",
+    "Literata",
+    "Merriweather",
+    "Times New Roman",
+    "Segoe UI",
+    "Calibri",
+    "Verdana",
+    "OpenDyslexic",
+];
+
+fn pct(v: f32) -> String {
+    format!("{:.0}%", v * 100.0)
+}
+
+impl App {
+    /// Handle input and draw one frame.
+    pub fn frame(&mut self, dt: f32) {
+        self.poll();
+        self.ui.animate = self.store.settings.animate;
+        self.ui.begin(dt);
+        self.dirty = false;
+        self.g.begin(self.pal.page);
+        if self.pop != Pop::None {
+            self.ui.modal = Some(self.pop_at);
+            // Clicking anywhere else closes the popup and does nothing more.
+            if self.ui.input.press && !self.pop_at.has(self.ui.input.at) {
+                self.pop = Pop::None;
+                self.ui.modal = Some(Rect::default());
+                self.dirty = true;
+            }
+        }
+        if self.book.is_some() {
+            self.reader()
+        } else {
+            self.home()
+        }
+        self.popup();
+        self.messages();
+        let g = &self.g;
+        self.ui.end(g);
+        if let Some(c) = self.ui.copied.take() {
+            self.later.push(Later::Copy(c));
+        }
+        if !self.g.end() {
+            self.g.generation = u32::MAX;
+        }
+    }
+
+    // ---- library ----
+
+    fn home(&mut self) {
+        let (w, h) = self.g.size();
+        let p = self.pal;
+        let side = if self.panel == Panel::Settings { PANEL_W.min(w) } else { 0.0 };
+        if side > 0.0 {
+            self.ui.covered.push(rect(w - side, 0.0, side, h));
+        }
+        let main = rect(0.0, 0.0, if w - side > 420.0 { w - side } else { w }, h);
+        let pad = (main.w * 0.05).clamp(20.0, 56.0);
+
+        if self.store.books.is_empty() && self.loading.is_none() && !self.importing {
+            let y = h * 0.36;
+            let full = rect(main.x, y - 60.0, main.w, 48.0);
+            self.ui.label_center(&self.g, full, "Open a book to start reading", if main.w > 560.0 { Font::Heading } else { Font::Title }, p.ink);
+            if self.ui.primary(&self.g, id("open"), rect(main.cx() - 80.0, y + 14.0, 160.0, 42.0), "Open a book") {
+                self.later.push(Later::OpenDialog);
+            }
+            let note = rect(main.cx() - 210.0f32.min(main.w / 2.0 - 16.0), y + 78.0, 420.0f32.min(main.w - 32.0), 60.0);
+            let t = self.ui.text_with("You can also drop files or folders here. EPUB, MOBI, AZW3, FB2, PDF, comics, Word, RTF, HTML, Markdown and plain text all work.", Font::Body, note.w, None, 0);
+            unsafe {
+                let _ = t.l.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            self.g.text(&t.l, note.x, note.y, p.muted);
+            self.gear(main);
+            self.right_panel(rect(w - side, 0.0, side, h));
+            return;
+        }
+
+        let list = id("library");
+        let top = 92.0;
+        let view = rect(main.x, top, main.w, h - top);
+        let (cw, gap) = (152.0, 28.0);
+        let cols = (((main.w - pad * 2.0 + gap) / (cw + gap)).floor() as usize).max(1);
+        let step = (main.w - pad * 2.0 - cw * cols as f32) / (cols.max(2) - 1) as f32;
+        let step = cw + step.min(gap * 1.7);
+        let ch = cw * 1.5;
+        let rh = ch + 84.0;
+        let off = self.ui.scroll_begin(&self.g, list, view);
+        let mut remove = None;
+        let mut open = None;
+        let books = std::mem::take(&mut self.store.books);
+        let mut fresh = 0;
+        for (i, b) in books.iter().enumerate() {
+            let c = rect(main.x + pad + (i % cols) as f32 * step, top + 8.0 + (i / cols) as f32 * rh - off, cw, ch);
+            if c.bottom() + 84.0 < top || c.y > h {
+                continue;
+            }
+            // Load a few covers per frame so a large library stays smooth while scrolling.
+            if !self.covers.contains_key(&b.id) {
+                if fresh < 4 {
+                    fresh += 1;
+                    let px = std::fs::read(self.store.cover_path(&b.id)).ok().and_then(|d| crate::gfx::decode(&d, |w, h| (w as u32, h as u32)));
+                    self.covers.insert(b.id.clone(), px.and_then(|p| self.g.bitmap(&p).ok()));
+                } else {
+                    self.ui.moving = true;
+                }
+            }
+            let k = id(("book", &b.id));
+            let cell = rect(c.x - 8.0, c.y - 8.0, c.w + 16.0, rh - 8.0);
+            let x = rect(c.right() - 32.0, c.y + 6.0, 26.0, 26.0);
+            let over_x = self.ui.over(x);
+            let (hot, _, clicked) = self.ui.click(k, cell);
+            let t = self.ui.ease(k, hot as u8 as f32, 18.0);
+            if t > 0.0 {
+                self.g.fill_round(cell, 10.0, p.hover.alpha(t));
+            }
+            match self.covers.get(&b.id).cloned().flatten() {
+                Some(bmp) => {
+                    let s = unsafe { bmp.GetSize() };
+                    let k = (cw / s.width).min(ch / s.height);
+                    let r = rect(c.x + (cw - s.width * k) / 2.0, c.bottom() - s.height * k, s.width * k, s.height * k);
+                    self.g.draw_bitmap_round(&bmp, r, 4.0);
+                    self.g.stroke_round(r, 4.0, p.ink.alpha(0.16), self.g.hair());
+                }
+                None => {
+                    self.g.fill_round(c, 4.0, p.page.mix(p.accent, 0.12));
+                    self.g.fill(rect(c.x + 14.0, c.y + 18.0, 26.0, 3.0), p.accent);
+                    let r = c.inset(14.0, 30.0);
+                    let t = self.ui.text_with(&b.title, Font::Title, r.w, None, 5);
+                    self.g.text(&t.l, r.x, r.y, p.ink);
+                }
+            }
+            let mut y = c.bottom() + 9.0;
+            if b.done > 0.0 {
+                let bar = rect(c.x, y, cw, 3.0);
+                self.g.fill_round(bar, 1.5, p.page.mix(p.ink, 0.16));
+                self.g.fill_round(rect(bar.x, bar.y, (cw * b.done).max(3.0), 3.0), 1.5, p.accent);
+            }
+            y += 9.0;
+            let t = self.ui.text_with(&b.title, Font::Strong, cw, None, 2);
+            self.g.text(&t.l, c.x, self.g.snap(y), p.ink);
+            if !b.author.is_empty() {
+                let r = rect(c.x, y + t.h + 1.0, cw, 18.0);
+                self.ui.label(&self.g, r, &b.author, Font::Small, p.muted);
+            }
+            if self.ui.ring && self.ui.focus == k {
+                self.g.stroke_round(cell, 10.0, p.accent, 2.0);
+            }
+            if hot {
+                self.g.fill_round(x, 6.0, if over_x { p.accent } else { p.page.alpha(0.92) });
+                self.ui.label_center(&self.g, x, icon::CLOSE, Font::IconSmall, if over_x { p.on_accent } else { p.ink });
+                self.ui.tip(k ^ 7, x, "Remove from library");
+            }
+            if clicked {
+                if over_x {
+                    remove = Some(b.id.clone());
+                } else {
+                    open = Some(b.clone());
+                }
+            }
+        }
+        let rows = books.len().div_ceil(cols);
+        self.store.books = books;
+        self.ui.scroll_end(&self.g, list, view, rows as f32 * rh + 24.0);
+
+        self.ui.label(&self.g, rect(main.x + pad, 22.0, 300.0, 50.0), "Library", Font::Heading, p.ink);
+        if self.importing {
+            self.ui.label(&self.g, rect(main.x + pad + 140.0, 32.0, 200.0, 36.0), "Adding books...", Font::Body, p.muted);
+        }
+        self.gear(main);
+        if self.ui.primary(&self.g, id("open"), rect(main.right() - 56.0 - 146.0, 26.0, 136.0, 38.0), "Open a book") {
+            self.later.push(Later::OpenDialog);
+        }
+        if let Some(i) = remove {
+            self.store.remove(&i);
+            self.covers.remove(&i);
+            self.dirty = true;
+        }
+        if let Some(b) = open {
+            self.open(b.path.into());
+        }
+        self.ui.covered.clear();
+        self.right_panel(rect(w - side, 0.0, side, h));
+    }
+
+    fn gear(&mut self, main: Rect) {
+        let r = rect(main.right() - 52.0, 26.0, 38.0, 38.0);
+        if self.ui.button(&self.g, id("gear"), r, icon::SETTINGS, "", self.panel == Panel::Settings) {
+            self.act(Action::Settings);
+        }
+        self.ui.tip(id("gear"), r, "Settings");
+    }
+
+    // ---- reader ----
+
+    fn reader(&mut self) {
+        let (w, h) = self.g.size();
+        let p = self.pal;
+        let area = self.page_area();
+        let near_edge = self.ui.input.at.1 >= 0.0 && (self.ui.input.at.1 < 60.0 || self.ui.input.at.1 > h - 60.0);
+        let open = self.panel != Panel::None || self.side != Side::None;
+        let bars = !self.full || open || self.idle < 2.5 && near_edge;
+        let side = if self.side == Side::None { Rect::default() } else { rect(0.0, TOP, SIDE_W.min(w), h - TOP) };
+        let panel = if self.panel == Panel::None { Rect::default() } else { rect(w - PANEL_W.min(w), TOP, PANEL_W.min(w), h - TOP) };
+        let dock = self.dock_rect(area);
+
+        // Tell the page which parts of it are hidden.
+        let mut cover = vec![side, panel, dock];
+        if bars {
+            cover.push(rect(0.0, 0.0, w, TOP));
+            cover.push(rect(0.0, h - BOTTOM, w, BOTTOM));
+        }
+        self.ui.covered = cover;
+        self.page(area);
+        self.ui.covered.clear();
+
+        if bars {
+            self.top_bar(w);
+            self.bottom_bar(w, h);
+        }
+        self.dock(dock);
+        self.left_side(side);
+        self.right_panel(panel);
+        let _ = p;
+    }
+
+    fn page(&mut self, area: Rect) {
+        self.page_input(area);
+        let auto = self.auto.as_ref().is_some_and(|a| !a.paused);
+        let slide = self.slide;
+        let Some(b) = &mut self.book else { return };
+        b.view.set_area(area);
+        b.view.compose();
+        let (a, z) = (b.view.first_visible(), b.view.last_visible());
+        let hits = &self.find.hits;
+        let show = self.side == Side::Find;
+        let from = hits.partition_point(|x| x.1 + 4000 < a);
+        let to = hits.partition_point(|x| x.0 <= z + 4000);
+        let m = Marks {
+            select: self.sel,
+            found: if show && from < to { &hits[from..to] } else { &[] },
+            current: self.find.at.filter(|_| show).and_then(|i| hits.get(i).copied()),
+            sentence: self.speech.sentence(),
+            word: self.speech.word(),
+            hover_link: self.hover_link,
+        };
+        if let Some((t, dir)) = slide {
+            // The new page glides in from the side it comes from.
+            self.g.clip(area);
+            self.g.offset(t * 48.0 * dir as f32, 0.0);
+            b.view.draw(&self.g, &self.pal, &mut self.pics, &m, false);
+            self.g.offset(0.0, 0.0);
+            self.g.fill(area, self.pal.page.alpha((t * 1.1).min(1.0)));
+            self.g.unclip();
+        } else {
+            b.view.draw(&self.g, &self.pal, &mut self.pics, &m, auto);
+        }
+    }
+
+    fn page_input(&mut self, area: Rect) {
+        let at = self.ui.input.at;
+        let over = self.ui.over(area) && self.pop == Pop::None;
+        let Some(b) = &mut self.book else { return };
+        let fixed = b.view.fixed();
+        let old = self.hover_link;
+        self.hover_link = None;
+        if over && self.ui.input.wheel != 0.0 {
+            let d = self.ui.input.wheel;
+            if b.view.look.paged {
+                // One notch is one page. Small precise steps add up to a page first.
+                self.glide += d;
+                if self.glide.abs() >= 60.0 {
+                    let dir = self.glide.signum() as i32;
+                    self.glide = 0.0;
+                    self.turn(dir);
+                }
+                self.glide = if self.glide.abs() < 60.0 { 0.0 } else { self.glide };
+            } else {
+                self.glide += d;
+            }
+            self.dirty = true;
+        }
+        let Some(b) = &mut self.book else { return };
+        if over || self.drag.is_some() {
+            let hit = b.view.hit(at);
+            if over && !fixed {
+                self.hover_link = hit.link;
+                if hit.link.is_some_and(|l| b.view.doc.links[l as usize] != Link::Dead) {
+                    self.ui.cursor = Cursor::Hand;
+                } else if hit.on_text {
+                    self.ui.cursor = Cursor::Text;
+                }
+            }
+            if over && self.ui.input.press {
+                self.dragged = false;
+                self.pop = Pop::None;
+                let r = match self.ui.input.clicks {
+                    _ if fixed => (hit.pos, hit.pos),
+                    1 if self.ui.input.shift && self.sel.is_some() => (self.sel.unwrap().0, hit.pos),
+                    1 => (hit.pos, hit.pos),
+                    2 => b.view.word_at(hit.pos),
+                    _ => {
+                        let k = &b.view.doc.blocks[b.view.doc.block_at(hit.pos)];
+                        (k.start, k.end)
+                    }
+                };
+                self.sel = (r.0 != r.1).then_some((r.0.min(r.1), r.0.max(r.1)));
+                self.drag = Some(r);
+                self.menu_hit = hit.pos;
+            } else if let Some(d) = self.drag
+                && self.ui.input.down
+                && !fixed
+            {
+                let (lo, hi) = if self.ui.input.clicks == 2 { b.view.word_at(hit.pos) } else { (hit.pos, hit.pos) };
+                let s = (d.0.min(lo), d.1.max(hi));
+                if s.0 != s.1 {
+                    self.sel = Some(s);
+                    self.dragged |= hit.pos != d.0;
+                }
+                // Dragging past an edge scrolls.
+                if !b.view.look.paged && (at.1 < area.y || at.1 > area.bottom()) {
+                    let d = if at.1 < area.y { at.1 - area.y } else { at.1 - area.bottom() };
+                    b.view.scroll(d.clamp(-40.0, 40.0) * 0.4);
+                    self.dirty = true;
+                }
+            }
+            if self.drag.is_some() && self.ui.input.release {
+                self.drag = None;
+                if !self.dragged && self.ui.input.clicks == 1 && self.sel.is_none() && over {
+                    if let Some(l) = hit.link {
+                        self.follow(l);
+                    } else if b.view.look.paged && !hit.on_text {
+                        // The outer thirds turn pages, like tapping an e-reader.
+                        let x = (at.0 - area.x) / area.w;
+                        if x < 0.3 {
+                            self.turn(-1);
+                        } else if x > 0.7 {
+                            self.turn(1);
+                        }
+                    }
+                }
+            }
+            if over && self.ui.input.context {
+                self.menu_hit = hit.pos;
+                let mut items = Vec::new();
+                if self.sel.is_some() {
+                    items.push((App::MENU_COPY, "Copy".to_string()));
+                    items.push((App::MENU_FIND, "Find in this book".to_string()));
+                    items.push((App::MENU_WEB, "Search the web".to_string()));
+                    items.push((0, String::new()));
+                }
+                if !fixed {
+                    items.push((App::MENU_LISTEN, "Listen from here".to_string()));
+                }
+                items.push((App::MENU_BOOKMARK, if self.marked().is_some() { "Remove bookmark" } else { "Bookmark this page" }.to_string()));
+                self.later.push(Later::Menu(items));
+            }
+        }
+        if old != self.hover_link {
+            self.dirty = true;
+        }
+    }
+
+    fn top_bar(&mut self, w: f32) {
+        let p = self.pal;
+        let bar = rect(0.0, 0.0, w, TOP);
+        self.g.fill(bar, p.page);
+        self.g.fill(rect(0.0, TOP - self.g.hair(), w, self.g.hair()), p.line);
+        let wide = w >= 940.0;
+        let mut l = bar.inset(8.0, 6.0);
+        let keys = |a: &App, k: Action, s: &str| {
+            let n = a.store.settings.keys.label(k);
+            if n.is_empty() { s.to_string() } else { format!("{s} ({n})") }
+        };
+        // (icon, label, action, on, on the right)
+        let marked = self.marked().is_some();
+        let left = [(icon::LIBRARY, "Library", Action::Library, false), (icon::CONTENTS, "Contents", Action::Contents, matches!(self.side, Side::Contents | Side::Bookmarks))];
+        let right = [
+            (icon::SETTINGS, "Settings", Action::Settings, self.panel == Panel::Settings),
+            (if self.full { icon::UNFULL } else { icon::FULL }, "Full screen", Action::FullScreen, false),
+            (icon::TEXT, "Text", Action::Text, self.panel == Panel::Text),
+            (icon::LISTEN, "Listen", Action::Listen, self.speech.active() || self.panel == Panel::Listen),
+            (icon::SCROLL, "Auto-scroll", Action::AutoScroll, self.auto.is_some()),
+            (if marked { icon::BOOKMARK_ON } else { icon::BOOKMARK_OFF }, "Bookmark", Action::Bookmark, marked),
+            (icon::SEARCH, "Find", Action::Find, self.side == Side::Find),
+        ];
+        for (ic, s, a, on) in left {
+            let label = if w >= 620.0 { s } else { "" };
+            let bw = if label.is_empty() { 40.0 } else { self.ui.text(s, Font::Body, 200.0).w + 48.0 };
+            let r = l.take_left(bw);
+            l.take_left(2.0);
+            let k = id(("bar", s));
+            if self.ui.button(&self.g, k, r, ic, label, on) {
+                self.act(a);
+            }
+            let t = keys(self, a, s);
+            self.ui.tip(k, r, t);
+        }
+        if !self.history.is_empty() {
+            let r = l.take_left(if w >= 720.0 { 78.0 } else { 40.0 });
+            if self.ui.button(&self.g, id("back"), r, icon::BACK, if w >= 720.0 { "Back" } else { "" }, false) {
+                self.act(Action::GoBack);
+            }
+            let t = keys(self, Action::GoBack, "Back to where you were");
+            self.ui.tip(id("back"), r, t);
+        }
+        let fixed_only = self.book.as_ref().is_some_and(|b| b.view.fixed() && b.view.doc.res.pdf().is_none());
+        for (i, (ic, s, a, on)) in right.into_iter().enumerate() {
+            if fixed_only && matches!(a, Action::Listen | Action::Find) {
+                continue;
+            }
+            let label = if wide && i > 1 { s } else { "" };
+            let bw = if label.is_empty() { 40.0 } else { self.ui.text(s, Font::Body, 200.0).w + 46.0 };
+            if l.w < bw {
+                break;
+            }
+            let r = l.take_right(bw);
+            l.take_right(2.0);
+            let k = id(("bar", s));
+            if self.ui.button(&self.g, k, r, ic, label, on) {
+                if a == Action::Listen && !self.speech.active() && self.panel != Panel::Listen {
+                    self.panel = Panel::Listen;
+                }
+                self.act(a);
+            }
+            let t = keys(self, a, s);
+            self.ui.tip(k, r, t);
+        }
+    }
+
+    fn bottom_bar(&mut self, w: f32, h: f32) {
+        let p = self.pal;
+        let bar = rect(0.0, h - BOTTOM, w, BOTTOM);
+        self.g.fill(bar, p.page);
+        let cur = self.toc_index();
+        let track = rect(24.0, bar.y + 2.0, w - 48.0, 16.0);
+        let k = id("scrub");
+        let (hot, _, _) = self.ui.click(k, track);
+        let held = self.ui.active() == k;
+        let Some(b) = &mut self.book else { return };
+        let len = b.view.doc.len().max(1) as f32;
+        let mut t = b.view.progress();
+        let at = ((self.ui.input.at.0 - track.x) / track.w).clamp(0.0, 1.0);
+        if held && self.ui.input.down {
+            if self.ui.input.press {
+                self.history.push(b.view.anchor);
+            }
+            t = at;
+            b.view.goto((at * len) as u32);
+            self.glide = 0.0;
+            self.dirty = true;
+        }
+        let grow = self.ui.ease(k, (hot || held) as u8 as f32, 20.0);
+        let hh = 3.0 + grow * 2.0;
+        self.g.fill_round(rect(track.x, track.cy() - hh / 2.0, track.w, hh), hh / 2.0, p.page.mix(p.ink, 0.16));
+        self.g.fill_round(rect(track.x, track.cy() - hh / 2.0, (track.w * t).max(hh), hh), hh / 2.0, p.accent);
+        if grow > 0.05 {
+            // Chapter marks appear when they are useful.
+            for c in b.view.doc.toc.iter().filter(|c| c.depth == 0) {
+                let x = track.x + track.w * c.pos as f32 / len;
+                self.g.fill(rect(self.g.snap(x), track.cy() - hh / 2.0, self.g.hair(), hh), p.page.alpha(grow));
+            }
+            self.g.circle(track.x + track.w * t, track.cy(), 4.0 + 3.0 * grow, p.accent);
+        }
+        if (hot || held) && b.view.doc.len() > 0 {
+            let d = &b.view.doc;
+            let pos = (at * len) as u32;
+            let s = if d.is_paged() { format!("Page {}", d.block_at(pos) + 1) } else { d.toc_at(pos).map_or(pct(at), |i| format!("{}  {}", d.toc[i].title, pct(at))) };
+            let t = self.ui.text(&s, Font::Small, 360.0);
+            let x = (self.ui.input.at.0 - t.w / 2.0 - 9.0).clamp(6.0, (w - t.w - 24.0).max(6.0));
+            let r = rect(self.g.snap(x), track.y - t.h - 16.0, t.w + 18.0, t.h + 10.0);
+            self.g.fill_round(r, 5.0, p.ink);
+            self.g.text(&t.l, r.x + 9.0, r.y + 5.0, p.page);
+        }
+        let line = rect(24.0, bar.y + 18.0, w - 48.0, 22.0);
+        let d = b.view.doc.clone();
+        let (anchor, last) = (b.view.anchor, b.view.last_visible());
+        let right = if d.is_paged() {
+            format!("Page {} of {}", d.block_at(anchor) + 1, d.blocks.len())
+        } else {
+            let end = cur.and_then(|i| d.toc.iter().map(|t| t.pos).filter(|p| *p > d.toc[i].pos && *p > anchor).min()).unwrap_or(d.len());
+            let min = end.saturating_sub(last.min(end)) as f32 / 6.0 / 230.0;
+            let left = if min < 1.0 { "less than a minute".into() } else { format!("{min:.0} min") };
+            format!("{}   {left} left in chapter", pct(t))
+        };
+        let rw = self.ui.label_right(&self.g, line, &right, Font::Small, p.muted);
+        if let Some(i) = cur {
+            self.ui.label(&self.g, rect(line.x, line.y, (line.w - rw - 24.0).max(0.0), line.h), &d.toc[i].title, Font::Small, p.muted);
+        }
+    }
+
+    // ---- floating transport for listening and auto-scroll ----
+
+    fn dock_rect(&self, area: Rect) -> Rect {
+        let w = if self.speech.active() {
+            456.0
+        } else if self.auto.is_some() {
+            400.0
+        } else {
+            return Rect::default();
+        };
+        let w = f32::min(w, area.w - 16.0);
+        rect((area.cx() - w / 2.0).round(), area.bottom() - 68.0, w, 52.0)
+    }
+
+    fn dock(&mut self, r: Rect) {
+        if r.w == 0.0 {
+            return;
+        }
+        let p = self.pal;
+        self.g.fill_round(rect(r.x, r.y + 2.0, r.w, r.h), 12.0, rgb(0).alpha(0.12));
+        self.g.fill_round(r, 12.0, p.panel);
+        self.g.stroke_round(r, 12.0, p.page.mix(p.ink, 0.22), self.g.hair().max(1.0));
+        let mut c = r.inset(8.0, 7.0);
+        if self.speech.active() {
+            for (ic, a, tip) in [
+                (icon::PREV, Action::PrevSentence, "Previous sentence"),
+                (if self.speech.paused() { icon::PLAY } else { icon::PAUSE }, Action::Listen, "Play or pause"),
+                (icon::NEXT, Action::NextSentence, "Next sentence"),
+            ] {
+                let b = c.take_left(38.0);
+                if self.ui.button(&self.g, id(("dock", tip)), b, ic, "", false) {
+                    self.act(a);
+                }
+                self.ui.tip(id(("dock", tip)), b, tip);
+            }
+            let close = c.take_right(38.0);
+            if self.ui.button(&self.g, id("dock-close"), close, icon::CLOSE, "", false) {
+                self.speech.stop();
+                self.dirty = true;
+            }
+            self.ui.tip(id("dock-close"), close, "Stop");
+            let rate = self.store.settings.rate;
+            let v = c.take_right(46.0);
+            self.ui.label_center(&self.g, v, &format!("{rate:.1}x"), Font::Body, p.ink);
+            let track = rect(c.right() - 92.0, c.y + 9.0, 92.0, 20.0);
+            if let Some(v) = self.ui.track(&self.g, id("rate"), track, rate, 0.5, 3.0, 0.1) {
+                self.set_rate((v * 10.0).round() / 10.0);
+            }
+            self.ui.tip(id("rate"), track, "Speed");
+            c.w -= 104.0;
+            c.x += 4.0;
+            let name = if self.speech.waiting() { "Preparing..." } else { self.speech.voice_name() }.to_string();
+            let i = id("dock-voice");
+            if self.ui.button(&self.g, i, c, "", &name, self.panel == Panel::Listen) {
+                self.panel = if self.panel == Panel::Listen { Panel::None } else { Panel::Listen };
+                self.dirty = true;
+            }
+            self.ui.tip(i, c, "Voices");
+        } else if let Some(a) = &mut self.auto {
+            let b = c.take_left(38.0);
+            let ic = if a.paused { icon::PLAY } else { icon::PAUSE };
+            if self.ui.button(&self.g, id("auto-play"), b, ic, "", false) {
+                a.paused = !a.paused;
+                self.dirty = true;
+            }
+            let close = c.take_right(38.0);
+            if self.ui.button(&self.g, id("auto-close"), close, icon::CLOSE, "", false) {
+                self.auto = None;
+                self.dirty = true;
+            }
+            self.ui.tip(id("auto-close"), close, "Stop");
+            let wpm = self.store.settings.wpm;
+            let v = c.take_right(126.0);
+            self.ui.label_center(&self.g, v, &format!("{wpm:.0} words/min"), Font::Body, p.ink);
+            let track = rect(c.x + 8.0, c.y + 9.0, c.w - 12.0, 20.0);
+            if let Some(v) = self.ui.track(&self.g, id("wpm"), track, wpm, 60.0, 700.0, 10.0) {
+                self.store.settings.wpm = v;
+                self.settings_changed();
+            }
+            self.ui.tip(id("wpm"), track, "Speed");
+        }
+    }
+
+    // ---- left side ----
+
+    fn left_side(&mut self, r: Rect) {
+        if self.side == Side::None {
+            return;
+        }
+        let p = self.pal;
+        let x = self.ui.ease_from(id("side"), -1.0, 0.0, 18.0);
+        self.dirty |= x != 0.0;
+        let r = rect(r.x + (x * r.w * 0.25).round(), r.y, r.w, r.h);
+        self.g.fill(r, p.panel);
+        self.g.fill(rect(r.right() - self.g.hair(), r.y, self.g.hair(), r.h), p.line);
+        let mut c = r;
+        let head = c.take_top(56.0).inset(12.0, 11.0);
+        let sel = match self.side {
+            Side::Contents => 0,
+            Side::Bookmarks => 1,
+            _ => 2,
+        };
+        let close = rect(head.right() - 32.0, head.y, 32.0, head.h);
+        if let Some(i) = self.ui.segments(&self.g, id("side-tabs"), rect(head.x, head.y, head.w - 40.0, head.h), &["Contents", "Bookmarks", "Find"], sel) {
+            self.side = [Side::Contents, Side::Bookmarks, Side::Find][i];
+            self.dirty = true;
+            if i == 2 {
+                self.act(Action::Find);
+            }
+        }
+        if self.ui.button(&self.g, id("side-close"), close, icon::CLOSE, "", false) {
+            self.side = Side::None;
+            self.dirty = true;
+            return;
+        }
+        c.h -= 4.0;
+        match self.side {
+            Side::Contents => self.contents(c),
+            Side::Bookmarks => self.bookmarks(c),
+            Side::Find => self.find_list(c),
+            Side::None => {}
+        }
+    }
+
+    fn contents(&mut self, r: Rect) {
+        let p = self.pal;
+        let cur = self.toc_index();
+        let Some(b) = &self.book else { return };
+        let d = b.view.doc.clone();
+        if d.toc.is_empty() {
+            self.ui.paragraph(&self.g, r.inset(20.0, 12.0), "This book has no contents list.", Font::Body, p.muted);
+            return;
+        }
+        let list = id("toc");
+        let rh = 34.0;
+        // Keep the current chapter in view when the list opens or the chapter changes.
+        let key = id(("toc-at", cur));
+        if self.ui.scrolls.insert(id("toc-key"), (key % 65521) as f32) != Some((key % 65521) as f32)
+            && let Some(i) = cur
+        {
+            self.ui.scroll_to(list, i as f32 * rh, rh, r.h);
+        }
+        let off = self.ui.scroll_begin(&self.g, list, r);
+        let first = (off / rh) as usize;
+        let mut go = None;
+        for (i, t) in d.toc.iter().enumerate().skip(first).take((r.h / rh) as usize + 2) {
+            let row = rect(r.x + 8.0, r.y + i as f32 * rh - off, r.w - 20.0, rh);
+            let on = cur == Some(i);
+            let k = id(("toc", i));
+            if self.ui.row(&self.g, k, row, on) {
+                go = Some(t.pos);
+            }
+            let ind = 12.0 + t.depth.min(5) as f32 * 14.0;
+            let c = if on {
+                p.accent
+            } else if t.depth == 0 {
+                p.ink
+            } else {
+                p.muted
+            };
+            let lr = rect(row.x + ind, row.y, row.w - ind - 8.0, rh);
+            self.ui.label(&self.g, lr, &t.title, if on { Font::Strong } else { Font::Body }, c);
+            if self.ui.text(&t.title, Font::Body, 2000.0).w > lr.w {
+                self.ui.tip(k, row, t.title.clone());
+            }
+        }
+        self.ui.scroll_end(&self.g, list, r, d.toc.len() as f32 * rh + 8.0);
+        if let Some(g) = go {
+            self.jump(g);
+            if self.page_area().x == 0.0 {
+                self.side = Side::None;
+            }
+        }
+    }
+
+    fn bookmarks(&mut self, mut r: Rect) {
+        let p = self.pal;
+        let add = r.take_top(48.0).inset(12.0, 5.0);
+        let on = self.marked().is_some();
+        if self.ui.outline(&self.g, id("add-mark"), add, if on { "Remove bookmark" } else { "Bookmark this page" }) {
+            self.bookmark();
+        }
+        let Some(b) = &self.book else { return };
+        let marks = b.rec.marks.clone();
+        let d = b.view.doc.clone();
+        let list = id("marks");
+        let rh = 66.0;
+        let off = self.ui.scroll_begin(&self.g, list, r);
+        let (mut go, mut del) = (None, None);
+        for (i, m) in marks.iter().enumerate() {
+            let row = rect(r.x + 8.0, r.y + i as f32 * rh - off, r.w - 20.0, rh - 4.0);
+            if row.bottom() < r.y || row.y > r.bottom() {
+                continue;
+            }
+            let x = rect(row.right() - 34.0, row.y + 6.0, 28.0, 28.0);
+            let over_x = self.ui.over(x);
+            if self.ui.row(&self.g, id(("mark", m.pos)), row, false) {
+                if over_x { del = Some(i) } else { go = Some(m.pos) }
+            }
+            if self.ui.over(row) {
+                self.ui.label_center(&self.g, x, icon::DELETE, Font::IconSmall, if over_x { p.accent } else { p.muted });
+            }
+            let c = row.inset(12.0, 7.0);
+            let place = d.toc_at(m.pos).map_or(String::new(), |t| format!("{}  ", d.toc[t].title)) + &pct(m.pos as f32 / d.len().max(1) as f32);
+            self.ui.label(&self.g, rect(c.x, c.y, c.w - 30.0, 16.0), &place, Font::Small, p.muted);
+            let t = self.ui.text_with(&m.text, Font::Body, c.w - 24.0, None, 1);
+            self.g.text(&t.l, c.x, c.y + 20.0, p.ink);
+        }
+        self.ui.scroll_end(&self.g, list, r, marks.len() as f32 * rh + 8.0);
+        if let Some(i) = del {
+            if let Some(b) = &mut self.book {
+                b.rec.marks.remove(i);
+            }
+            self.save_now();
+            self.dirty = true;
+        }
+        if let Some(g) = go {
+            self.jump(g);
+        }
+    }
+
+    fn find_list(&mut self, mut r: Rect) {
+        let p = self.pal;
+        let k = id("find");
+        let box_ = r.take_top(48.0).inset(12.0, 5.0);
+        let mut q = std::mem::take(&mut self.find.query);
+        let changed = self.ui.field(&self.g, k, box_, &mut q, "Find in this book", false);
+        self.find.query = q;
+        if changed {
+            self.search();
+        }
+        for e in std::mem::take(&mut self.ui.edits) {
+            match e {
+                Edit::Enter => self.find_step(if self.ui.input.shift { -1 } else { 1 }),
+                Edit::Down => self.find_step(1),
+                Edit::Up => self.find_step(-1),
+                _ => {}
+            }
+        }
+        if self.find.query.trim().is_empty() {
+            return;
+        }
+        let n = self.find.hits.len();
+        let mut info = r.take_top(28.0).inset(16.0, 0.0);
+        let next = info.take_right(28.0);
+        let prev = info.take_right(30.0);
+        let s = match (n, self.find.at) {
+            (0, _) => "No matches".to_string(),
+            (_, Some(i)) => format!("{} of {n}", i + 1),
+            (1, _) => "1 match".into(),
+            _ => format!("{n} matches"),
+        };
+        self.ui.label(&self.g, info, &s, Font::Small, p.muted);
+        if n == 0 {
+            return;
+        }
+        if self.ui.button(&self.g, id("find-prev"), prev, icon::LEFT, "", false) {
+            self.find_step(-1);
+        }
+        if self.ui.button(&self.g, id("find-next"), next, icon::RIGHT, "", false) {
+            self.find_step(1);
+        }
+        r.take_top(4.0);
+        let list = id("hits");
+        let rh = 58.0;
+        if let Some(i) = self.find.at
+            && self.ui.scrolls.insert(id("hit-key"), i as f32) != Some(i as f32)
+        {
+            self.ui.scroll_to(list, i as f32 * rh, rh, r.h);
+        }
+        let off = self.ui.scroll_begin(&self.g, list, r);
+        let mut go = None;
+        let d = self.book.as_ref().unwrap().view.doc.clone();
+        for i in (off / rh) as usize..n.min(((off + r.h) / rh) as usize + 1) {
+            let (a, z) = self.find.hits[i];
+            let row = rect(r.x + 8.0, r.y + i as f32 * rh - off, r.w - 20.0, rh - 2.0);
+            if self.ui.row(&self.g, id(("hit", i)), row, self.find.at == Some(i)) {
+                go = Some(i);
+            }
+            let b = &d.blocks[d.block_at(a)];
+            let from = a.saturating_sub(28).max(b.start);
+            // Start at a word boundary.
+            let from = if from > b.start { (from..a).find(|i| d.text[*i as usize] == 32).map_or(from, |i| i + 1) } else { from };
+            let pre = d.string(from, a).replace('\n', " ");
+            let hit = d.string(a, z).replace('\n', " ");
+            let post = d.string(z, (z + 60).min(b.end.max(z))).replace('\n', " ");
+            let s = format!("{pre}{hit}{post}");
+            let c = row.inset(12.0, 8.0);
+            let t = self.ui.text_with(&s, Font::Body, c.w, None, 2);
+            // Tint the match itself.
+            let (p0, p1) = (pre.encode_utf16().count() as u32, hit.encode_utf16().count() as u32);
+            unsafe {
+                let mut m = [Default::default(); 4];
+                let mut k = 0;
+                if t.l.HitTestTextRange(p0, p1, 0.0, 0.0, Some(&mut m), &mut k).is_ok() {
+                    for m in m[..k as usize].iter().filter(|m| m.top < t.h) {
+                        self.g.fill_round(rect(c.x + m.left - 1.0, c.y + m.top, m.width + 2.0, m.height), 3.0, p.mark);
+                    }
+                }
+            }
+            self.g.text(&t.l, c.x, c.y, p.ink);
+        }
+        self.ui.scroll_end(&self.g, list, r, n as f32 * rh + 8.0);
+        if let Some(i) = go {
+            self.find_go(i);
+        }
+    }
+
+    // ---- right side ----
+
+    fn right_panel(&mut self, r: Rect) {
+        if self.panel == Panel::None || r.w == 0.0 {
+            return;
+        }
+        let p = self.pal;
+        let x = self.ui.ease_from(id(("panel", self.panel == Panel::Text, self.panel == Panel::Listen)), 1.0, 0.0, 18.0);
+        self.dirty |= x != 0.0;
+        let r = rect(r.x + (x * r.w * 0.25).round(), r.y, r.w, r.h);
+        self.g.fill(r, p.panel);
+        self.g.fill(rect(r.x, r.y, self.g.hair(), r.h), p.line);
+        let mut c = r;
+        let head = c.take_top(54.0);
+        let title = match self.panel {
+            Panel::Text => "Text",
+            Panel::Listen => "Listen",
+            _ => "Settings",
+        };
+        self.ui.label(&self.g, rect(head.x + 20.0, head.y + 4.0, 200.0, 48.0), title, Font::Title, p.ink);
+        if self.ui.button(&self.g, id("panel-close"), rect(head.right() - 46.0, head.y + 11.0, 34.0, 34.0), icon::CLOSE, "", false) {
+            self.panel = Panel::None;
+            self.pop = Pop::None;
+            self.dirty = true;
+            return;
+        }
+        let list = id(("panel-body", title));
+        let off = self.ui.scroll_begin(&self.g, list, c);
+        let mut y = c.y + 4.0 - off;
+        let body = rect(c.x + 20.0, y, c.w - 40.0, 0.0);
+        match self.panel {
+            Panel::Text => self.text_panel(body, &mut y),
+            Panel::Listen => self.listen_panel(body, &mut y),
+            _ => self.settings_panel(body, &mut y),
+        }
+        self.ui.scroll_end(&self.g, list, c, y + off - c.y + 20.0);
+    }
+
+    fn text_panel(&mut self, r: Rect, y: &mut f32) {
+        let p = self.pal;
+        let l = self.store.settings.look.clone();
+        let mut row = |h: f32| {
+            let c = rect(r.x, *y, r.w, h);
+            *y += h;
+            c
+        };
+        // Page colours.
+        let n = THEMES.len() + 1;
+        let cols = 4;
+        let sw = (r.w - 10.0 * (cols - 1) as f32) / cols as f32;
+        let grid = row(2.0 * 52.0 + 14.0);
+        for i in 0..n {
+            let (page, ink, name) = THEMES.get(i).map_or((l.custom.0, l.custom.1, "Custom"), |t| (t.page, t.ink, t.name));
+            let c = rect(grid.x + (i % cols) as f32 * (sw + 10.0), grid.y + (i / cols) as f32 * 58.0, sw, 48.0);
+            let k = id(("theme", i));
+            let (hot, _, clicked) = self.ui.click(k, c);
+            self.g.fill_round(c, 8.0, page);
+            let on = l.theme == i;
+            self.g.stroke_round(
+                c,
+                8.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.muted
+                } else {
+                    p.page.mix(p.ink, 0.25)
+                },
+                if on { 2.0 } else { self.g.hair().max(1.0) },
+            );
+            self.ui.label_center(&self.g, c, if i == CUSTOM { "Custom" } else { "Aa" }, if i == CUSTOM { Font::Small } else { Font::Title }, ink);
+            if self.ui.ring && self.ui.focus == k {
+                self.g.stroke_round(c.inset(-3.0, -3.0), 11.0, p.accent, 2.0);
+            }
+            self.ui.tip(k, c, name);
+            if clicked {
+                self.look(|l| l.theme = i);
+            }
+        }
+        if l.theme == CUSTOM {
+            let c = row(44.0);
+            for (k, s, col) in [(true, "Page", l.custom.0), (false, "Text", l.custom.1)] {
+                let b = rect(c.x + if k { 0.0 } else { r.w / 2.0 + 5.0 }, c.y, r.w / 2.0 - 5.0, 34.0);
+                if self.ui.outline(&self.g, id(("custom", k)), b, s) {
+                    self.pop = Pop::Color(k);
+                    self.hsv = col.to_hsv();
+                    let (_, h) = self.g.size();
+                    self.pop_at = rect(r.x - 4.0, (b.bottom() + 6.0).min(h - 292.0), r.w + 8.0, 284.0);
+                    self.ui.blur();
+                }
+                self.g.fill_round(rect(b.x + 10.0, b.y + 9.0, 16.0, 16.0), 4.0, col);
+                self.g.stroke_round(rect(b.x + 10.0, b.y + 9.0, 16.0, 16.0), 4.0, p.faint, self.g.hair());
+            }
+        } else {
+            let c = row(50.0);
+            if let Some(v) = self.ui.slider(&self.g, id("contrast"), c, "Contrast", &pct(l.contrast), l.contrast, 0.4, 1.0, 0.05) {
+                self.look(|l| l.contrast = v);
+            }
+        }
+        let c = row(58.0);
+        if let Some(v) = self.ui.slider(&self.g, id("warmth"), c, "Warmth", &pct(l.warmth), l.warmth, 0.0, 1.0, 0.05) {
+            self.look(|l| l.warmth = v);
+        }
+        let (fixed, pdf) = self.book.as_ref().map_or((false, false), |b| (b.view.fixed(), b.view.doc.res.pdf().is_some()));
+        if !fixed {
+            let c = row(44.0);
+            let b = rect(c.x, c.y, c.w, 36.0);
+            let k = id("font");
+            let (hot, _, clicked) = self.ui.click(k, b);
+            self.g.fill_round(b, 6.0, if hot { p.hover } else { p.page });
+            self.g.stroke_round(b, 6.0, p.page.mix(p.ink, 0.25), self.g.hair().max(1.0));
+            let t = self.ui.text_with(&l.font, Font::Body, b.w - 44.0, Some(&l.font), 1);
+            self.g.text(&t.l, b.x + 12.0, self.g.snap(b.y + (b.h - t.h) / 2.0), p.ink);
+            self.ui.label_center(&self.g, rect(b.right() - 32.0, b.y, 28.0, b.h), icon::DOWN, Font::IconSmall, p.muted);
+            if self.ui.ring && self.ui.focus == k {
+                self.g.stroke_round(b.inset(-2.0, -2.0), 8.0, p.accent, 2.0);
+            }
+            if clicked {
+                self.open_fonts(b);
+            }
+        }
+        if fixed {
+            let c = row(56.0);
+            if let Some(v) = self.ui.slider(&self.g, id("zoom"), c, "Zoom", &pct(l.zoom), l.zoom, 0.4, 5.0, 0.05) {
+                self.look(|l| l.zoom = v);
+            }
+        } else {
+            let doc = self.book.as_ref().unwrap().view.doc.clone();
+            let (para, ind) = (l.para(&doc), l.indent(&doc));
+            type Set = fn(&mut Look, f32);
+            let rows: [(&str, String, f32, f32, f32, f32, Set); 8] = [
+                ("Size", format!("{:.0}", l.size), l.size, 9.0, 60.0, 1.0, |l, v| l.size = v),
+                ("Weight", format!("{}", l.weight), l.weight as f32, 200.0, 800.0, 50.0, |l, v| l.weight = v as u16),
+                ("Line spacing", format!("{:.2}", l.line), l.line, 1.0, 2.6, 0.05, |l, v| l.line = v),
+                ("Paragraph spacing", format!("{para:.2}"), para, 0.0, 2.0, 0.05, |l, v| l.para = Some(v)),
+                ("First line indent", format!("{ind:.1}"), ind, 0.0, 4.0, 0.1, |l, v| l.indent = Some(v)),
+                ("Letter spacing", format!("{:.2}", l.letter), l.letter, -0.03, 0.2, 0.01, |l, v| l.letter = v),
+                ("Column width", format!("{:.0}", l.width), l.width, 18.0, 80.0, 1.0, |l, v| l.width = v),
+                ("", String::new(), 0.0, 0.0, 0.0, 0.0, |_, _| {}),
+            ];
+            for (s, val, v, lo, hi, step, set) in rows.into_iter().filter(|r| !r.0.is_empty()) {
+                let c = row(50.0);
+                if let Some(v) = self.ui.slider(&self.g, id(("look", s)), c, s, &val, v, lo, hi, step) {
+                    self.look(|l| set(l, v));
+                }
+            }
+            row(4.0);
+            let c = row(44.0);
+            if let Some(i) = self.ui.segments(&self.g, id("align"), rect(c.x, c.y, c.w, 34.0), &["Left aligned", "Justified"], l.justify as usize) {
+                self.look(|l| l.justify = i == 1);
+            }
+        }
+        let c = row(44.0);
+        if let Some(i) = self.ui.segments(&self.g, id("mode"), rect(c.x, c.y, c.w, 34.0), &["Scrolling", "Pages"], l.paged as usize) {
+            self.look(|l| l.paged = i == 1);
+        }
+        if l.paged {
+            let c = row(36.0);
+            if self.ui.toggle(&self.g, id("spread"), c, "Two pages side by side", l.spread) {
+                self.look(|l| l.spread = !l.spread);
+            }
+        }
+        if !fixed {
+            let c = row(36.0);
+            if self.ui.toggle(&self.g, id("hyphenate"), c, "Hyphenate long words", l.hyphenate) {
+                self.look(|l| l.hyphenate = !l.hyphenate);
+            }
+        } else if pdf {
+            let c = row(36.0);
+            if self.ui.toggle(&self.g, id("invert"), c, "Use my page colours", l.invert) {
+                self.look(|l| l.invert = !l.invert);
+            }
+        }
+        row(12.0);
+        let c = row(36.0);
+        if self.ui.outline(&self.g, id("reset"), c, "Reset text settings") {
+            self.look(|l| *l = Look::default());
+        }
+    }
+
+    fn open_fonts(&mut self, b: Rect) {
+        let (_, h) = self.g.size();
+        self.pop = Pop::Fonts;
+        let top = b.bottom() + 4.0;
+        self.pop_at = rect(b.x, top, b.w, (h - top - 12.0).clamp(160.0, 460.0));
+        self.ui.scrolls.insert(id("font-list"), 0.0);
+        self.dirty = true;
+        if self.fonts.lock().unwrap().is_empty() {
+            // Listing every installed family takes a moment, so it happens elsewhere.
+            let (out, wake) = (self.fonts.clone(), self.wake.clone());
+            std::thread::spawn(move || {
+                let v = crate::shell::font_families();
+                *out.lock().unwrap() = v;
+                wake();
+            });
+        }
+    }
+
+    fn popup(&mut self) {
+        let r = self.pop_at;
+        let p = self.pal;
+        if self.pop == Pop::None || self.panel != Panel::Text {
+            self.pop = Pop::None;
+            return;
+        }
+        self.g.fill_round(rect(r.x - 1.0, r.y + 3.0, r.w + 2.0, r.h), 10.0, rgb(0).alpha(0.14));
+        self.g.fill_round(r, 8.0, p.panel);
+        self.g.stroke_round(r, 8.0, p.page.mix(p.ink, 0.25), self.g.hair().max(1.0));
+        match self.pop {
+            Pop::Fonts => {
+                let all = self.fonts.lock().unwrap().clone();
+                if all.is_empty() {
+                    self.ui.label_center(&self.g, r, "Finding fonts...", Font::Body, p.muted);
+                    return;
+                }
+                let best: Vec<&str> = READING.iter().copied().filter(|f| all.iter().any(|a| a == f)).collect();
+                let cur = self.store.settings.look.font.clone();
+                let list = id("font-list");
+                let view = r.inset(4.0, 4.0);
+                let rh = 34.0;
+                let off = self.ui.scroll_begin(&self.g, list, view);
+                let total = best.len() + all.len();
+                let mut pick = None;
+                for i in (off / rh) as usize..total.min(((off + view.h) / rh) as usize + 1) {
+                    let split = i >= best.len();
+                    let name = if split { all[i - best.len()].as_str() } else { best[i] };
+                    let c = rect(view.x, view.y + i as f32 * rh - off + if split { 9.0 } else { 0.0 }, view.w - 8.0, rh);
+                    if i == best.len() {
+                        self.g.fill(rect(c.x + 8.0, c.y - 5.0, c.w - 16.0, self.g.hair()), p.line);
+                    }
+                    if self.ui.row(&self.g, id(("font", i)), c, name == cur) {
+                        pick = Some(name.to_string());
+                    }
+                    let t = self.ui.text_with(name, Font::Body, c.w - 20.0, Some(name), 1);
+                    self.g.text(&t.l, c.x + 10.0, self.g.snap(c.y + (rh - t.h) / 2.0), if name == cur { p.accent } else { p.ink });
+                }
+                self.ui.scroll_end(&self.g, list, view, total as f32 * rh + 12.0);
+                if let Some(f) = pick {
+                    self.look(|l| l.font = f);
+                    self.pop = Pop::None;
+                }
+            }
+            Pop::Color(page) => {
+                let c = r.inset(14.0, 14.0);
+                let sv = rect(c.x, c.y, c.w, 170.0);
+                let (h, s, v) = self.hsv;
+                // Saturation across, brightness down, drawn as fine cells.
+                let (nx, ny) = (48, 28);
+                for i in 0..nx {
+                    for j in 0..ny {
+                        let cell = rect(sv.x + sv.w * i as f32 / nx as f32, sv.y + sv.h * j as f32 / ny as f32, sv.w / nx as f32 + 0.7, sv.h / ny as f32 + 0.7);
+                        self.g.fill(cell, Color::from_hsv(h, i as f32 / (nx - 1) as f32, 1.0 - j as f32 / (ny - 1) as f32));
+                    }
+                }
+                let hue = rect(c.x, sv.bottom() + 12.0, c.w, 16.0);
+                for i in 0..72 {
+                    self.g.fill(rect(hue.x + hue.w * i as f32 / 72.0, hue.y, hue.w / 72.0 + 0.7, hue.h), Color::from_hsv(i as f32 * 5.0, 1.0, 1.0));
+                }
+                let mut n = (h, s, v);
+                let at = self.ui.input.at;
+                for (k, r) in [("sv", sv), ("hue", hue)] {
+                    self.ui.click(id(k), r);
+                    if self.ui.active() == id(k) && self.ui.input.down {
+                        let (x, y) = (((at.0 - r.x) / r.w).clamp(0.0, 1.0), ((at.1 - r.y) / r.h).clamp(0.0, 1.0));
+                        if k == "sv" {
+                            (n.1, n.2) = (x, 1.0 - y);
+                        } else {
+                            n.0 = x * 359.0;
+                        }
+                    }
+                }
+                let (cx, cy) = (sv.x + n.1 * sv.w, sv.y + (1.0 - n.2) * sv.h);
+                self.g.ring(cx, cy, 7.0, rgb(0), 3.0);
+                self.g.ring(cx, cy, 7.0, rgb(0xFFFFFF), 1.5);
+                let hx = hue.x + n.0 / 359.0 * hue.w;
+                self.g.fill_round(rect(hx - 3.0, hue.y - 3.0, 6.0, hue.h + 6.0), 3.0, rgb(0));
+                self.g.fill_round(rect(hx - 2.0, hue.y - 2.0, 4.0, hue.h + 4.0), 2.0, rgb(0xFFFFFF));
+                let col = Color::from_hsv(n.0, n.1, n.2);
+                let foot = rect(c.x, hue.bottom() + 14.0, c.w, 34.0);
+                let mut hex = format!("{:06X}", col.0 & 0xFF_FFFF);
+                let mut typed = None;
+                if self.ui.field(&self.g, id("hex"), rect(foot.x, foot.y, 110.0, 34.0), &mut hex, "", false) {
+                    let t = hex.trim().trim_start_matches('#');
+                    if t.len() == 6
+                        && let Ok(v) = u32::from_str_radix(t, 16)
+                    {
+                        typed = Some(rgb(v));
+                    }
+                }
+                let custom = self.store.settings.look.custom;
+                let ratio = custom.0.contrast(custom.1);
+                self.ui.label_right(
+                    &self.g,
+                    foot,
+                    &if ratio < 4.5 { format!("Hard to read ({ratio:.1})") } else { format!("Contrast {ratio:.1}") },
+                    Font::Small,
+                    if ratio < 4.5 { p.accent } else { p.muted },
+                );
+                if let Some(t) = typed {
+                    n = t.to_hsv();
+                }
+                if n != self.hsv {
+                    self.hsv = n;
+                    let col = Color::from_hsv(n.0, n.1, n.2);
+                    self.look(|l| if page { l.custom.0 = col } else { l.custom.1 = col });
+                }
+            }
+            Pop::None => {}
+        }
+    }
+
+    fn settings_panel(&mut self, r: Rect, y: &mut f32) {
+        let p = self.pal;
+        let mut row = |h: f32| {
+            let c = rect(r.x, *y, r.w, h);
+            *y += h;
+            c
+        };
+        let c = row(40.0);
+        let on = self.integrated;
+        if self.ui.toggle(&self.g, id("integrate"), c, "Add to Start menu and Open with", on) {
+            self.integrated = !on;
+            self.later.push(Later::Integrate(!on));
+        }
+        if on {
+            let c = row(44.0);
+            if self.ui.outline(&self.g, id("defaults"), rect(c.x, c.y + 2.0, c.w, 34.0), "Choose default apps") {
+                self.later.push(Later::DefaultApps);
+            }
+        }
+        let c = row(40.0);
+        let a = self.store.settings.animate;
+        if self.ui.toggle(&self.g, id("animate"), c, "Smooth scrolling and page turns", a) {
+            self.store.settings.animate = !a;
+            self.settings_changed();
+        }
+        row(14.0);
+        let c = row(34.0);
+        self.ui.label(&self.g, c, "Keyboard", Font::Strong, p.ink);
+        for i in ACTIONS {
+            let c = row(34.0);
+            let k = id(("key", i.id));
+            let (_, h) = self.g.size();
+            if c.bottom() < 0.0 || c.y > h {
+                continue;
+            }
+            if self.ui.row(&self.g, k, rect(c.x - 8.0, c.y, c.w + 16.0, c.h), self.rebinding == Some(i.action)) {
+                self.rebinding = Some(i.action);
+                self.ui.blur();
+                self.dirty = true;
+            }
+            let keys = if self.rebinding == Some(i.action) { "Press a key".to_string() } else { self.store.settings.keys.of(i.action).take(2).map(|k| k.to_string()).collect::<Vec<_>>().join(", ") };
+            let w = self.ui.label_right(&self.g, c, &keys, Font::Body, if self.rebinding == Some(i.action) { p.accent } else { p.muted });
+            self.ui.label(&self.g, rect(c.x, c.y, c.w - w - 10.0, c.h), i.label, Font::Body, p.ink);
+        }
+        row(8.0);
+        let c = row(36.0);
+        if self.ui.outline(&self.g, id("reset-keys"), c, "Reset keyboard") {
+            self.store.settings.keys = Keymap::default();
+            self.settings_changed();
+        }
+        let c = row(40.0);
+        self.ui.label(&self.g, c, concat!("Quire ", env!("CARGO_PKG_VERSION")), Font::Small, p.muted);
+    }
+
+    fn listen_panel(&mut self, r: Rect, y: &mut f32) {
+        let _ = (r, y);
+    }
+
+    // ---- messages ----
+
+    fn messages(&mut self) {
+        let (w, h) = self.g.size();
+        let p = self.pal;
+        if self.loading.is_some() {
+            self.ui.cursor = Cursor::Wait;
+        }
+        if let Some(n) = self.notice.clone() {
+            let bw = (w - 32.0).min(520.0);
+            let t = self.ui.text_with(&n, Font::Body, bw - 84.0, None, 0);
+            let r = rect(((w - bw) / 2.0).round(), h - t.h - 60.0, bw, t.h + 32.0);
+            self.g.fill_round(r, 10.0, p.ink);
+            self.g.text(&t.l, r.x + 20.0, r.y + 16.0, p.page);
+            let x = rect(r.right() - 48.0, r.cy() - 17.0, 34.0, 34.0);
+            let (hot, _, clicked) = self.ui.click(id("notice"), x);
+            self.ui.label_center(&self.g, x, icon::CLOSE, Font::IconSmall, if hot { p.page } else { p.page.mix(p.ink, 0.25) });
+            if clicked {
+                self.notice = None;
+                self.dirty = true;
+            }
+        }
+        if let Some((s, left)) = self.toast.clone() {
+            let t = self.ui.text(&s, Font::Body, w - 60.0);
+            let a = (left * 5.0).clamp(0.0, 1.0);
+            let up = if self.dock_rect(self.page_area()).w > 0.0 { 76.0 } else { 0.0 };
+            let r = rect(((w - t.w) / 2.0 - 18.0).round(), h - BOTTOM - 52.0 - up, t.w + 36.0, 38.0);
+            self.g.fill_round(r, 19.0, p.ink.alpha(a));
+            self.g.text(&t.l, r.x + 18.0, self.g.snap(r.y + (r.h - t.h) / 2.0), p.page.alpha(a));
+        }
+    }
+}

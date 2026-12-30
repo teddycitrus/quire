@@ -1,0 +1,344 @@
+//! Settings, the library and reading positions, kept as small JSON files.
+
+use crate::file::Source;
+use crate::geom::rgb;
+use crate::json::{Json, obj};
+use crate::keys::*;
+use crate::look::Look;
+use std::path::{Path, PathBuf};
+
+pub struct Dirs {
+    /// Roams with the user: settings and library.
+    pub data: PathBuf,
+    /// Can be rebuilt or downloaded again: covers, voices, speech clips.
+    pub cache: PathBuf,
+}
+
+impl Dirs {
+    pub fn standard() -> Dirs {
+        // A folder named "data" next to the program makes the install portable.
+        if let Some(p) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("data"))).filter(|p| p.is_dir()) {
+            return Dirs { cache: p.join("cache"), data: p };
+        }
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        Dirs { data: env("APPDATA").join("Quire"), cache: env("LOCALAPPDATA").join("Quire") }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    /// "windows", "natural" or "elevenlabs".
+    pub engine: String,
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub look: Look,
+    pub keys: Keymap,
+    /// Auto-scroll speed in words per minute.
+    pub wpm: f32,
+    pub voice: Option<Voice>,
+    pub rate: f32,
+    pub animate: bool,
+    /// Physical pixels: x, y, width, height, and whether maximised.
+    pub window: Option<(i32, i32, i32, i32, bool)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { look: Look::default(), keys: Keymap::default(), wpm: 220.0, voice: None, rate: 1.0, animate: true, window: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Bookmark {
+    pub pos: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Book {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub author: String,
+    pub format: String,
+    pub pos: u32,
+    pub len: u32,
+    pub done: f32,
+    /// Seconds since 1970.
+    pub opened: f64,
+    pub marks: Vec<Bookmark>,
+}
+
+pub struct Store {
+    pub dirs: Dirs,
+    pub settings: Settings,
+    pub books: Vec<Book>,
+}
+
+fn write_atomic(p: &Path, s: &str) -> std::io::Result<()> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, p).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn read(p: &Path) -> Json {
+    std::fs::read_to_string(p).ok().and_then(|s| Json::parse(&s)).unwrap_or_default()
+}
+
+pub fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs() as f64)
+}
+
+/// Identifies a book by content, so moving or renaming the file keeps its position.
+pub fn fingerprint(p: &Path) -> Option<String> {
+    let s = Source::open(p).ok()?;
+    let n = s.len();
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ n;
+    for chunk in [s.read(0, 4096).ok()?, s.read(n / 2, 4096).ok()?, s.read(n.saturating_sub(4096), 4096).ok()?] {
+        for b in chunk {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Some(format!("{h:016x}"))
+}
+
+fn book(j: &Json) -> Option<Book> {
+    let s = |k: &str| j.get(k).str().unwrap_or("").to_string();
+    let n = |k: &str| j.get(k).num().unwrap_or(0.0);
+    let id = s("id");
+    if id.is_empty() {
+        return None;
+    }
+    Some(Book {
+        id,
+        path: s("path"),
+        title: s("title"),
+        author: s("author"),
+        format: s("format"),
+        pos: n("position") as u32,
+        len: n("length") as u32,
+        done: n("done") as f32,
+        opened: n("opened"),
+        marks: j.get("bookmarks").arr().iter().map(|m| Bookmark { pos: m.get("position").num().unwrap_or(0.0) as u32, text: m.get("text").str().unwrap_or("").into() }).collect(),
+    })
+}
+
+fn book_json(b: &Book) -> Json {
+    obj([
+        ("id", b.id.as_str().into()),
+        ("path", b.path.as_str().into()),
+        ("title", b.title.as_str().into()),
+        ("author", b.author.as_str().into()),
+        ("format", b.format.as_str().into()),
+        ("position", b.pos.into()),
+        ("length", b.len.into()),
+        ("done", b.done.into()),
+        ("opened", b.opened.into()),
+        ("bookmarks", b.marks.iter().map(|m| obj([("position", m.pos.into()), ("text", m.text.as_str().into())])).collect::<Vec<_>>().into()),
+    ])
+}
+
+fn settings(j: &Json) -> Settings {
+    let d = Settings::default();
+    let l = j.get("look");
+    let f = |j: &Json, k: &str, d: f32, lo: f32, hi: f32| j.get(k).num().map_or(d, |v| (v as f32).clamp(lo, hi));
+    let b = |j: &Json, k: &str, d: bool| j.get(k).bool().unwrap_or(d);
+    let opt = |k: &str, hi: f32| l.get(k).num().map(|v| (v as f32).clamp(0.0, hi));
+    let col = |k: &str, d| l.get(k).num().map_or(d, |v| rgb(v as u32 & 0xFF_FFFF));
+    let look = Look {
+        font: l.get("font").str().map_or(d.look.font.clone(), |s| s.into()),
+        size: f(l, "size", d.look.size, 8.0, 96.0),
+        weight: f(l, "weight", d.look.weight as f32, 100.0, 900.0) as u16,
+        line: f(l, "line", d.look.line, 1.0, 3.0),
+        para: opt("paragraph", 3.0),
+        indent: opt("indent", 5.0),
+        letter: f(l, "letter", 0.0, -0.05, 0.3),
+        justify: b(l, "justify", d.look.justify),
+        hyphenate: b(l, "hyphenate", d.look.hyphenate),
+        width: f(l, "width", d.look.width, 16.0, 120.0),
+        paged: b(l, "pages", d.look.paged),
+        spread: b(l, "spread", d.look.spread),
+        zoom: 1.0,
+        theme: f(l, "theme", d.look.theme as f32, 0.0, crate::look::CUSTOM as f32) as usize,
+        custom: (col("custom-page", d.look.custom.0), col("custom-ink", d.look.custom.1)),
+        contrast: f(l, "contrast", d.look.contrast, 0.4, 1.0),
+        warmth: f(l, "warmth", 0.0, 0.0, 1.0),
+        invert: b(l, "recolour-pages", d.look.invert),
+    };
+    // Only changed actions are stored, so new defaults reach existing users.
+    let mut keys = Keymap::default();
+    for i in ACTIONS {
+        if let Json::Arr(a) = j.get("keys").get(i.id) {
+            keys.keys.retain(|k| k.1 != i.action);
+            for c in a.iter().filter_map(|c| c.num()) {
+                let c = Combo::from_code(c as u32);
+                keys.keys.retain(|k| k.0 != c);
+                keys.keys.push((c, i.action));
+            }
+        }
+    }
+    let v = j.get("voice");
+    let w: Vec<f64> = j.get("window").arr().iter().filter_map(|v| v.num()).collect();
+    Settings {
+        look,
+        keys,
+        wpm: f(j, "words-per-minute", d.wpm, 40.0, 1200.0),
+        voice: v.get("engine").str().map(|e| Voice { engine: e.into(), id: v.get("id").str().unwrap_or("").into(), name: v.get("name").str().unwrap_or("").into() }),
+        rate: f(j, "speech-rate", d.rate, 0.5, 3.0),
+        animate: b(j, "animate", d.animate),
+        window: (w.len() == 5 && w[2] > 100.0 && w[3] > 100.0).then(|| (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32, w[4] != 0.0)),
+    }
+}
+
+fn settings_json(s: &Settings) -> Json {
+    let l = &s.look;
+    let opt = |v: Option<f32>| v.map_or(Json::Null, |v| v.into());
+    let base = Keymap::default();
+    let changed = ACTIONS
+        .iter()
+        .filter(|i| s.keys.of(i.action).collect::<Vec<_>>() != base.of(i.action).collect::<Vec<_>>())
+        .map(|i| (i.id.to_string(), s.keys.of(i.action).map(|k| k.code().into()).collect::<Vec<Json>>().into()))
+        .collect();
+    obj([
+        (
+            "look",
+            obj([
+                ("font", l.font.as_str().into()),
+                ("size", l.size.into()),
+                ("weight", (l.weight as u32).into()),
+                ("line", l.line.into()),
+                ("paragraph", opt(l.para)),
+                ("indent", opt(l.indent)),
+                ("letter", l.letter.into()),
+                ("justify", l.justify.into()),
+                ("hyphenate", l.hyphenate.into()),
+                ("width", l.width.into()),
+                ("pages", l.paged.into()),
+                ("spread", l.spread.into()),
+                ("theme", (l.theme as u32).into()),
+                ("custom-page", (l.custom.0.0 & 0xFF_FFFF).into()),
+                ("custom-ink", (l.custom.1.0 & 0xFF_FFFF).into()),
+                ("contrast", l.contrast.into()),
+                ("warmth", l.warmth.into()),
+                ("recolour-pages", l.invert.into()),
+            ]),
+        ),
+        ("keys", Json::Obj(changed)),
+        ("words-per-minute", s.wpm.into()),
+        ("voice", s.voice.as_ref().map_or(Json::Null, |v| obj([("engine", v.engine.as_str().into()), ("id", v.id.as_str().into()), ("name", v.name.as_str().into())]))),
+        ("speech-rate", s.rate.into()),
+        ("animate", s.animate.into()),
+        ("window", s.window.map_or(Json::Null, |w| [w.0 as f64, w.1 as f64, w.2 as f64, w.3 as f64, w.4 as u8 as f64].map(Json::Num).to_vec().into())),
+    ])
+}
+
+impl Store {
+    pub fn load(dirs: Dirs) -> Store {
+        let settings = settings(&read(&dirs.data.join("settings.json")));
+        let mut s = Store { dirs, settings, books: Vec::new() };
+        s.reload_books();
+        s
+    }
+
+    pub fn reload_books(&mut self) {
+        self.books = read(&self.dirs.data.join("library.json")).get("books").arr().iter().filter_map(book).collect();
+        self.books.sort_by(|a, b| b.opened.total_cmp(&a.opened));
+    }
+
+    pub fn save_settings(&self) {
+        let _ = write_atomic(&self.dirs.data.join("settings.json"), &settings_json(&self.settings).text());
+    }
+
+    /// Write one book back. The file is read again first, because another window may have
+    /// saved its own book in the meantime.
+    pub fn save_book(&mut self, b: &Book) {
+        self.reload_books();
+        self.books.retain(|o| o.id != b.id);
+        self.books.insert(0, b.clone());
+        self.write_books();
+    }
+
+    pub fn save_books(&mut self, new: Vec<Book>) {
+        self.reload_books();
+        for b in new {
+            if !self.books.iter().any(|o| o.id == b.id) {
+                self.books.push(b);
+            }
+        }
+        self.write_books();
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.reload_books();
+        self.books.retain(|o| o.id != id);
+        self.write_books();
+        let _ = std::fs::remove_file(self.cover_path(id));
+    }
+
+    fn write_books(&mut self) {
+        self.books.sort_by(|a, b| b.opened.total_cmp(&a.opened));
+        let j = obj([("books", self.books.iter().map(book_json).collect::<Vec<_>>().into())]);
+        let _ = write_atomic(&self.dirs.data.join("library.json"), &j.text());
+    }
+
+    pub fn cover_path(&self, id: &str) -> PathBuf {
+        self.dirs.cache.join("covers").join(format!("{id}.jpg"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp(n: &str) -> Dirs {
+        let p = std::env::temp_dir().join(format!("quire-test-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        Dirs { data: p.join("d"), cache: p.join("c") }
+    }
+
+    #[test]
+    fn settings_survive() {
+        let mut s = Store::load(temp("settings"));
+        assert_eq!(s.settings, Settings::default());
+        s.settings.look.font = "Georgia".into();
+        s.settings.look.para = Some(0.5);
+        s.settings.look.theme = 4;
+        s.settings.keys.rebind(Action::Listen, Combo { vk: 0x51, ctrl: true, shift: false, alt: false });
+        s.settings.voice = Some(Voice { engine: "windows".into(), id: "x".into(), name: "Zira \"US\"".into() });
+        s.settings.window = Some((-8, 10, 900, 700, true));
+        s.save_settings();
+        let dirs = Dirs { data: s.dirs.data.clone(), cache: s.dirs.cache.clone() };
+        let mut r = Store::load(dirs).settings;
+        r.keys.keys.sort_by_key(|k| k.0.code());
+        s.settings.keys.keys.sort_by_key(|k| k.0.code());
+        assert_eq!(r, s.settings);
+        // A damaged file falls back to defaults instead of failing.
+        std::fs::write(s.dirs.data.join("settings.json"), "{ nope").unwrap();
+        assert_eq!(Store::load(Dirs { data: s.dirs.data.clone(), cache: s.dirs.cache.clone() }).settings, Settings::default());
+        let _ = std::fs::remove_dir_all(s.dirs.data.parent().unwrap());
+    }
+
+    #[test]
+    fn two_windows_do_not_lose_books() {
+        let d = temp("books");
+        let mut a = Store::load(Dirs { data: d.data.clone(), cache: d.cache.clone() });
+        let mut b = Store::load(Dirs { data: d.data.clone(), cache: d.cache.clone() });
+        let mk = |id: &str, t: f64| Book { id: id.into(), title: id.into(), opened: t, pos: 7, marks: vec![Bookmark { pos: 3, text: "hi".into() }], ..Book::default() };
+        a.save_book(&mk("one", 1.0));
+        b.save_book(&mk("two", 2.0));
+        a.reload_books();
+        assert_eq!(a.books, [mk("two", 2.0), mk("one", 1.0)]);
+        a.remove("two");
+        b.reload_books();
+        assert_eq!(b.books.len(), 1);
+        let _ = std::fs::remove_dir_all(d.data.parent().unwrap());
+    }
+}
