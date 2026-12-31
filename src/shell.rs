@@ -14,6 +14,43 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
+/// Whether Windows is set to dark mode for apps.
+pub fn windows_dark() -> bool {
+    let (mut v, mut n) = (1u32, 4u32);
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut v).cast()), Some(&mut n)) };
+    r.is_ok() && v == 0
+}
+
+/// A time of day the way this PC writes it, such as "9:30 PM" or "21:30".
+pub fn clock(h: f32) -> String {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    let m = (h * 60.0).round() as u16;
+    let t = SYSTEMTIME { wYear: 2026, wMonth: 1, wDay: 1, wHour: m / 60 % 24, wMinute: m % 60, ..Default::default() };
+    let mut b = [0u16; 32];
+    let n = unsafe { GetTimeFormatEx(None, TIME_NOSECONDS, Some(&t), None, Some(&mut b)) };
+    if n > 1 { String::from_utf16_lossy(&b[..n as usize - 1]) } else { format!("{:02}:{:02}", m / 60, m % 60) }
+}
+
+/// Local time in hours, such as 21.5.
+pub fn hour() -> f32 {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    t.wHour as f32 + t.wMinute as f32 / 60.0 + t.wSecond as f32 / 3600.0
+}
+
+/// Call at the start of every thread that uses Windows PDF, imaging, speech or sound.
+///
+/// COM stays on for the life of the process. If it were left to each thread, Windows would
+/// unload those libraries when the last one ends, while the bindings still hold pointers
+/// into them.
+pub fn com() {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| {
+        let _ = windows::core::init_mta();
+    });
+}
+
 pub fn font_families() -> Vec<String> {
     let mut out = Vec::new();
     unsafe {

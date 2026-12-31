@@ -70,7 +70,7 @@ pub fn open(path: &Path, as_text: bool) -> Result<Doc> {
         return Err(Error::Empty);
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let mut doc = load(src, path, &ext, as_text)?;
+    let mut doc = load(src, path, &ext, as_text, true)?;
     if doc.blocks.is_empty() {
         return Err(Error::Empty);
     }
@@ -80,7 +80,7 @@ pub fn open(path: &Path, as_text: bool) -> Result<Doc> {
     Ok(doc)
 }
 
-fn zipped(z: Zip) -> Result<Doc> {
+fn zipped(z: Zip, path: &Path, outer: bool) -> Result<Doc> {
     let has = |n: &str| z.find(n).is_some();
     let ends = |x: &str| z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(x)).map(|e| e.name.clone());
     if z.entries.iter().all(|e| e.encrypted) {
@@ -116,14 +116,25 @@ fn zipped(z: Zip) -> Result<Doc> {
             return Ok(d);
         }
     }
+    // A single book of some other kind that was zipped for sending. One level only, so an
+    // archive that contains itself cannot go on forever.
+    let inside = |e: &crate::zip::Entry| {
+        let x = e.name.rsplit_once('.').map_or(String::new(), |x| x.1.to_ascii_lowercase());
+        matches!(x.as_str(), "epub" | "mobi" | "azw" | "azw3" | "prc" | "pdb" | "docx" | "odt" | "rtf" | "tcr" | "cbz").then_some(x)
+    };
+    let mut books = (0..z.entries.len()).filter_map(|i| Some((i, inside(&z.entries[i])?)));
+    if let (true, Some((i, ext)), None) = (outer, books.next(), books.next()) {
+        let data = z.get(i as u32).ok_or(Error::Damaged("the book inside cannot be unpacked"))?;
+        return load(Source::Mem(data), path, &ext, false, false);
+    }
     comic::zip(z)
 }
 
-fn load(src: Source, path: &Path, ext: &str, as_text: bool) -> Result<Doc> {
+fn load(src: Source, path: &Path, ext: &str, as_text: bool, outer: bool) -> Result<Doc> {
     let head = src.read(0, 4096)?;
     let has = |s: &[u8]| memchr::memmem::find(&head, s).is_some();
     if head.starts_with(b"PK") {
-        return zipped(Zip::open(src).ok_or(Error::Damaged("the archive cannot be read"))?);
+        return zipped(Zip::open(src).ok_or(Error::Damaged("the archive cannot be read"))?, path, outer);
     }
     if head.starts_with(b"Rar!") || head.starts_with(b"7z\xBC\xAF") || head.get(257..262) == Some(b"ustar") {
         return comic::packed(path);
@@ -156,6 +167,9 @@ fn load(src: Source, path: &Path, ext: &str, as_text: bool) -> Result<Doc> {
         if head.starts_with(magic) {
             return Err(Error::Convert(name));
         }
+    }
+    if comic::is_picture(&format!("x.{ext}")) {
+        return comic::single(src);
     }
     let utf16 = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) || head.starts_with(b"<\0") || head.starts_with(b"\0<");
     if !utf16 && head.iter().filter(|c| **c < 9 || (14..27).contains(*c)).count() * 50 > head.len() {

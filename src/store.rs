@@ -4,7 +4,7 @@ use crate::file::Source;
 use crate::geom::rgb;
 use crate::json::{Json, obj};
 use crate::keys::*;
-use crate::look::Look;
+use crate::look::{CUSTOM, LOW_BRIGHTNESS, Light, Look};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,9 +41,24 @@ pub struct Voice {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutoNight {
+    Off,
+    /// Night while Windows is in dark mode.
+    Windows,
+    /// Night between two times of day.
+    Hours,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Holds the colours in use. The other half of the day waits in `other`.
     pub look: Look,
+    pub night: bool,
+    pub other: Light,
+    pub auto_night: AutoNight,
+    /// When night starts and ends, in hours.
+    pub hours: (f32, f32),
     pub keys: Keymap,
     /// Auto-scroll speed in words per minute.
     pub wpm: f32,
@@ -58,7 +73,20 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { look: Look::default(), keys: Keymap::default(), wpm: 220.0, voice: None, rate: 1.0, eleven_model: String::new(), animate: true, window: None }
+        Settings {
+            night: false,
+            other: Light::night(),
+            auto_night: AutoNight::Windows,
+            hours: (21.0, 7.0),
+            look: Look::default(),
+            keys: Keymap::default(),
+            wpm: 220.0,
+            voice: None,
+            rate: 1.0,
+            eleven_model: String::new(),
+            animate: true,
+            window: None,
+        }
     }
 }
 
@@ -161,14 +189,40 @@ fn book_json(b: &Book) -> Json {
     ])
 }
 
+fn light(j: &Json, d: Light) -> Light {
+    let f = |k: &str, d: f32, lo: f32, hi: f32| j.get(k).num().map_or(d, |v| (v as f32).clamp(lo, hi));
+    let col = |k: &str, d| j.get(k).num().map_or(d, |v| rgb(v as u32 & 0xFF_FFFF));
+    Light {
+        theme: f("theme", d.theme as f32, 0.0, CUSTOM as f32) as usize,
+        custom: (col("custom-page", d.custom.0), col("custom-ink", d.custom.1)),
+        contrast: f("contrast", d.contrast, 0.4, 1.0),
+        warmth: f("warmth", d.warmth, 0.0, 1.0),
+        brightness: f("brightness", d.brightness, LOW_BRIGHTNESS, 1.0),
+    }
+}
+
+fn light_json(l: &Light) -> Json {
+    obj([
+        ("theme", (l.theme as u32).into()),
+        ("custom-page", (l.custom.0.0 & 0xFF_FFFF).into()),
+        ("custom-ink", (l.custom.1.0 & 0xFF_FFFF).into()),
+        ("contrast", l.contrast.into()),
+        ("warmth", l.warmth.into()),
+        ("brightness", l.brightness.into()),
+    ])
+}
+
 fn settings(j: &Json) -> Settings {
     let d = Settings::default();
     let l = j.get("look");
     let f = |j: &Json, k: &str, d: f32, lo: f32, hi: f32| j.get(k).num().map_or(d, |v| (v as f32).clamp(lo, hi));
     let b = |j: &Json, k: &str, d: bool| j.get(k).bool().unwrap_or(d);
     let opt = |k: &str, hi: f32| l.get(k).num().map(|v| (v as f32).clamp(0.0, hi));
-    let col = |k: &str, d| l.get(k).num().map_or(d, |v| rgb(v as u32 & 0xFF_FFFF));
-    let look = Look {
+    // Before there was a night, the only colours were stored with the look.
+    let day = light(if *j.get("day") == Json::Null { l } else { j.get("day") }, Light::day());
+    let dark = light(j.get("night"), Light::night());
+    let night = b(j, "night-on", false);
+    let mut look = Look {
         font: l.get("font").str().map_or(d.look.font.clone(), |s| s.into()),
         size: f(l, "size", d.look.size, 8.0, 96.0),
         weight: f(l, "weight", d.look.weight as f32, 100.0, 900.0) as u16,
@@ -182,12 +236,10 @@ fn settings(j: &Json) -> Settings {
         paged: b(l, "pages", d.look.paged),
         spread: b(l, "spread", d.look.spread),
         zoom: 1.0,
-        theme: f(l, "theme", d.look.theme as f32, 0.0, crate::look::CUSTOM as f32) as usize,
-        custom: (col("custom-page", d.look.custom.0), col("custom-ink", d.look.custom.1)),
-        contrast: f(l, "contrast", d.look.contrast, 0.4, 1.0),
-        warmth: f(l, "warmth", 0.0, 0.0, 1.0),
         invert: b(l, "recolour-pages", d.look.invert),
+        ..d.look.clone()
     };
+    look.set_light(if night { dark } else { day });
     // Only changed actions are stored, so new defaults reach existing users.
     let mut keys = Keymap::default();
     for i in ACTIONS {
@@ -204,6 +256,14 @@ fn settings(j: &Json) -> Settings {
     let w: Vec<f64> = j.get("window").arr().iter().filter_map(|v| v.num()).collect();
     Settings {
         look,
+        night,
+        other: if night { day } else { dark },
+        auto_night: match j.get("night-switch").str() {
+            Some("off") => AutoNight::Off,
+            Some("hours") => AutoNight::Hours,
+            _ => AutoNight::Windows,
+        },
+        hours: (f(j, "night-from", d.hours.0, 0.0, 23.75), f(j, "night-to", d.hours.1, 0.0, 23.75)),
         keys,
         wpm: f(j, "words-per-minute", d.wpm, 40.0, 1200.0),
         voice: v.get("engine").str().map(|e| Voice { engine: e.into(), id: v.get("id").str().unwrap_or("").into(), name: v.get("name").str().unwrap_or("").into() }),
@@ -216,6 +276,7 @@ fn settings(j: &Json) -> Settings {
 
 fn settings_json(s: &Settings) -> Json {
     let l = &s.look;
+    let (day, night) = if s.night { (s.other, l.light()) } else { (l.light(), s.other) };
     let opt = |v: Option<f32>| v.map_or(Json::Null, |v| v.into());
     let base = Keymap::default();
     let changed = ACTIONS
@@ -239,14 +300,23 @@ fn settings_json(s: &Settings) -> Json {
                 ("width", l.width.into()),
                 ("pages", l.paged.into()),
                 ("spread", l.spread.into()),
-                ("theme", (l.theme as u32).into()),
-                ("custom-page", (l.custom.0.0 & 0xFF_FFFF).into()),
-                ("custom-ink", (l.custom.1.0 & 0xFF_FFFF).into()),
-                ("contrast", l.contrast.into()),
-                ("warmth", l.warmth.into()),
                 ("recolour-pages", l.invert.into()),
             ]),
         ),
+        ("day", light_json(&day)),
+        ("night", light_json(&night)),
+        ("night-on", s.night.into()),
+        (
+            "night-switch",
+            match s.auto_night {
+                AutoNight::Off => "off",
+                AutoNight::Windows => "windows",
+                AutoNight::Hours => "hours",
+            }
+            .into(),
+        ),
+        ("night-from", s.hours.0.into()),
+        ("night-to", s.hours.1.into()),
         ("keys", Json::Obj(changed)),
         ("words-per-minute", s.wpm.into()),
         ("voice", s.voice.as_ref().map_or(Json::Null, |v| obj([("engine", v.engine.as_str().into()), ("id", v.id.as_str().into()), ("name", v.name.as_str().into())]))),
@@ -365,6 +435,11 @@ mod tests {
         s.settings.look.font = "Georgia".into();
         s.settings.look.para = Some(0.5);
         s.settings.look.theme = 4;
+        s.settings.look.brightness = 0.6;
+        s.settings.night = true;
+        s.settings.other.warmth = 0.2;
+        s.settings.auto_night = AutoNight::Hours;
+        s.settings.hours = (22.5, 6.25);
         s.settings.keys.rebind(Action::Listen, Combo { vk: 0x51, ctrl: true, shift: false, alt: false });
         s.settings.voice = Some(Voice { engine: "windows".into(), id: "x".into(), name: "Zira \"US\"".into() });
         s.settings.window = Some((-8, 10, 900, 700, true));

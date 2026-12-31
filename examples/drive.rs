@@ -130,6 +130,15 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(14));
                 }
             }
+            "speech" => println!(
+                "active {} waiting {} voice {:?} sentence {:?} word {:?} error {:?}",
+                a.speech.active(),
+                a.speech.waiting(),
+                a.speech.voice().map(|v| v.name.clone()),
+                a.speech.sentence(),
+                a.speech.word(),
+                a.speech.error
+            ),
             "shot" => {
                 frame(&mut a);
                 a.g.save_png(r).unwrap();

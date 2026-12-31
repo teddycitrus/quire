@@ -1,0 +1,24 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --release
+      - run: cargo build --release --bin quire
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/quire.exe quire.exe
+          sha256sum quire.exe > quire.exe.sha256
+          gh release create "$GITHUB_REF_NAME" quire.exe quire.exe.sha256 --title "Quire $GITHUB_REF_NAME" --generate-notes

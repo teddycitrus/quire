@@ -29,6 +29,8 @@ pub struct Look {
     pub contrast: f32,
     /// 0 is neutral, 1 is candle light.
     pub warmth: f32,
+    /// Dims the whole window, pictures included.
+    pub brightness: f32,
     /// Invert fixed pages in dark themes.
     pub invert: bool,
 }
@@ -53,10 +55,33 @@ impl Default for Look {
             custom: (rgb(0xF3F0E8), rgb(0x2A2A28)),
             contrast: 0.85,
             warmth: 0.0,
+            brightness: 1.0,
             invert: true,
         }
     }
 }
+
+/// The part of the look that belongs to the light in the room. Day and night each have one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub theme: usize,
+    pub custom: (Color, Color),
+    pub contrast: f32,
+    pub warmth: f32,
+    pub brightness: f32,
+}
+
+impl Light {
+    pub fn day() -> Light {
+        Look::default().light()
+    }
+    /// For a dark room: dark page, softer and warmer text, everything a little dimmer.
+    pub fn night() -> Light {
+        Light { theme: 5, custom: (rgb(0x14110D), rgb(0xCDBFA8)), contrast: 0.7, warmth: 0.35, brightness: 0.8 }
+    }
+}
+
+pub const LOW_BRIGHTNESS: f32 = 0.35;
 
 pub struct Theme {
     pub name: &'static str,
@@ -104,6 +129,13 @@ fn warm(c: Color, w: f32) -> Color {
 }
 
 impl Look {
+    pub fn light(&self) -> Light {
+        Light { theme: self.theme, custom: self.custom, contrast: self.contrast, warmth: self.warmth, brightness: self.brightness }
+    }
+    pub fn set_light(&mut self, l: Light) {
+        (self.theme, self.custom, self.contrast, self.warmth, self.brightness) = (l.theme, l.custom, l.contrast, l.warmth, l.brightness);
+    }
+
     pub fn colors(&self) -> (Color, Color) {
         let (page, ink) = match THEMES.get(self.theme) {
             Some(t) => (t.page, t.ink.mix(t.page, (1.0 - self.contrast) * 0.5)),
@@ -160,7 +192,7 @@ impl Look {
 
     /// True when switching between the two needs a new layout and not just new colours.
     pub fn reflows(&self, o: &Look) -> bool {
-        let k = |l: &Look| Look { theme: 0, contrast: 0.0, warmth: 0.0, custom: Default::default(), invert: false, ..l.clone() };
+        let k = |l: &Look| Look { theme: 0, contrast: 0.0, warmth: 0.0, brightness: 1.0, custom: Default::default(), invert: false, ..l.clone() };
         k(self) != k(o)
     }
 }

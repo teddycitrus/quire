@@ -15,16 +15,7 @@ fn reading_aloud() {
     let mut set = store.settings.clone();
     let mut s = Speech::new(&store, Arc::new(|| {}));
     let d = Arc::new(quire::formats::open(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/sample.epub")), false).unwrap());
-    let Some(v) = std::thread::spawn(|| {
-        unsafe {
-            let _ = ::windows::Win32::System::Com::CoInitializeEx(None, ::windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        windows::voices()
-    })
-    .join()
-    .unwrap()
-    .into_iter()
-    .find(|v| v.lang.starts_with("en")) else {
+    let Some(v) = std::thread::spawn(windows::voices).join().unwrap().into_iter().find(|v| v.lang.starts_with("en")) else {
         return eprintln!("no Windows voice, skipped");
     };
     set.voice = Some(Voice { engine: WINDOWS.into(), id: v.id, name: v.name });

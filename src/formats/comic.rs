@@ -108,6 +108,22 @@ pub fn zip(z: Zip) -> Result<Doc> {
     Ok(a.finish(Box::new(ZipImages { zip: z, keys })))
 }
 
+struct One(crate::file::Source);
+impl Resources for One {
+    fn image(&self, _: u32) -> Option<Vec<u8>> {
+        self.0.all().ok()
+    }
+}
+
+/// One picture on its own.
+pub fn single(src: crate::file::Source) -> Result<Doc> {
+    if crate::gfx::image_size(&src.all()?).is_none() {
+        return Err(Error::Damaged("the picture cannot be read"));
+    }
+    let (a, _) = build(vec!["1".into()], "Picture")?;
+    Ok(a.finish(Box::new(One(src))))
+}
+
 type Handle = *mut c_void;
 
 /// The handful of libarchive functions needed here.

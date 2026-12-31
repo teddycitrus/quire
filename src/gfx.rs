@@ -374,7 +374,7 @@ fn wic() -> Option<IWICImagingFactory> {
     WIC.with_borrow_mut(|w| {
         if w.is_none() {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                crate::shell::com();
                 *w = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
             }
         }

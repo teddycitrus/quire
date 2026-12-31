@@ -58,7 +58,8 @@ fn key_down(vk: VIRTUAL_KEY) -> bool {
 
 /// Match the title bar to the page so the window reads as one surface.
 fn tint_frame(h: HWND, a: &App) {
-    let (page, text) = (a.pal.page.colorref(), a.pal.muted.colorref());
+    let dim = |c: crate::geom::Color| crate::geom::rgb(0).mix(c, a.store.settings.look.brightness).colorref();
+    let (page, text) = (dim(a.pal.page), dim(a.pal.muted));
     if TINT.replace(page) == page {
         return;
     }
@@ -234,7 +235,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 with(|a| a.drop_files(files));
             }
             WM_SETTINGCHANGE => {
-                with(|a| a.dirty = true);
+                let dark = shell::windows_dark();
+                with(|a| {
+                    a.windows_dark = dark;
+                    a.auto_night();
+                    a.dirty = true;
+                });
             }
             WM_ENDSESSION | WM_CLOSE => {
                 with(|a| {
@@ -412,6 +418,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
 
         trace("window created");
         let raw = h.0 as isize;
+        shell::com();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = PostMessageW(Some(HWND(raw as _)), WM_WAKE, WPARAM(0), LPARAM(0));
@@ -425,6 +432,8 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         let g = Gfx::with_device(d3d, Some(h), dw, client(h), scale_of(h))?;
         trace("graphics ready");
         let mut app = App::new(g, store, wake)?;
+        app.windows_dark = shell::windows_dark();
+        app.auto_night();
         trace("app ready");
         if let Some((p, t)) = book {
             match t.join() {

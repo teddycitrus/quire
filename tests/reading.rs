@@ -364,3 +364,49 @@ fn wheel_and_keys_move_the_right_way() {
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn day_and_night_keep_their_own_settings() {
+    let root = std::env::temp_dir().join(format!("quire-night-{}", std::process::id()));
+    let dirs = || Dirs { data: root.join("d"), cache: root.join("c") };
+    let mut a = App::new(gfx(), Store::load(dirs()), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    let press = |a: &mut App, vk| {
+        a.event(Ev::Key(Combo { vk, ctrl: false, shift: false, alt: false }));
+        a.tick(0.02);
+        a.frame(0.02);
+    };
+    // Works in the library, before any book is open.
+    a.tick(0.02);
+    assert!(!a.store.settings.night && !a.pal.dark);
+    a.look(|l| (l.theme, l.brightness) = (2, 0.9));
+    press(&mut a, b'D' as u16);
+    assert!(a.store.settings.night && a.pal.dark, "D switches to night");
+    a.look(|l| (l.theme, l.brightness, l.warmth, l.size) = (6, 0.5, 0.8, 27.0));
+    press(&mut a, b'D' as u16);
+    let l = &a.store.settings.look;
+    assert_eq!((l.theme, l.brightness, l.warmth, l.size), (2, 0.9, 0.0, 27.0), "day comes back, the text size is shared");
+    // Both survive a restart, in either state.
+    press(&mut a, b'D' as u16);
+    a.save_now();
+    let b = Store::load(dirs()).settings;
+    assert_eq!((b.night, b.look.theme, b.look.brightness, b.other.theme), (true, 6, 0.5, 2));
+
+    // Following Windows: it switches when Windows does, and a choice by hand is kept.
+    a.store.settings.auto_night = AutoNight::Windows;
+    a.windows_dark = false;
+    a.tick(0.02);
+    assert!(a.store.settings.night, "Windows did not change, so neither does this");
+    a.windows_dark = true;
+    a.tick(0.02);
+    press(&mut a, b'D' as u16);
+    a.tick(0.02);
+    assert!(!a.store.settings.night, "the choice made by hand was overruled");
+    a.windows_dark = false;
+    a.tick(0.02);
+    a.windows_dark = true;
+    a.tick(0.02);
+    assert!(a.store.settings.night);
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}

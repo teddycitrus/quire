@@ -5,7 +5,7 @@ use crate::doc::*;
 use crate::geom::*;
 use crate::keys::*;
 use crate::look::*;
-use crate::store::Voice;
+use crate::store::{AutoNight, Voice};
 use crate::ui::*;
 use crate::view::Marks;
 
@@ -57,6 +57,12 @@ impl App {
         self.messages();
         let g = &self.g;
         self.ui.end(g);
+        // Dimming comes last so that it covers pictures and controls alike.
+        let b = self.store.settings.look.brightness;
+        if b < 1.0 {
+            let (w, h) = self.g.size();
+            self.g.fill(rect(0.0, 0.0, w, h), rgb(0).alpha(1.0 - b));
+        }
         if let Some(c) = self.ui.copied.take() {
             self.later.push(Later::Copy(c));
         }
@@ -70,7 +76,7 @@ impl App {
     fn home(&mut self) {
         let (w, h) = self.g.size();
         let p = self.pal;
-        let side = if self.panel == Panel::Settings { PANEL_W.min(w) } else { 0.0 };
+        let side = if matches!(self.panel, Panel::Settings | Panel::Theme) { PANEL_W.min(w) } else { 0.0 };
         if side > 0.0 {
             self.ui.covered.push(rect(w - side, 0.0, side, h));
         }
@@ -90,7 +96,7 @@ impl App {
                 let _ = t.l.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             self.g.text(&t.l, note.x, note.y, p.muted);
-            self.gear(main);
+            self.corner(main);
             self.right_panel(rect(w - side, 0.0, side, h));
             return;
         }
@@ -186,8 +192,8 @@ impl App {
         if self.importing {
             self.ui.label(&self.g, rect(main.x + pad + 140.0, 32.0, 200.0, 36.0), "Adding books...", Font::Body, p.muted);
         }
-        self.gear(main);
-        if self.ui.primary(&self.g, id("open"), rect(main.right() - 56.0 - 146.0, 26.0, 136.0, 38.0), "Open a book") {
+        let x = self.corner(main);
+        if self.ui.primary(&self.g, id("open"), rect(x - 142.0, 26.0, 136.0, 38.0), "Open a book") {
             self.later.push(Later::OpenDialog);
         }
         if let Some(i) = remove {
@@ -202,12 +208,33 @@ impl App {
         self.right_panel(rect(w - side, 0.0, side, h));
     }
 
-    fn gear(&mut self, main: Rect) {
-        let r = rect(main.right() - 52.0, 26.0, 38.0, 38.0);
-        if self.ui.button(&self.g, id("gear"), r, icon::SETTINGS, "", self.panel == Panel::Settings) {
-            self.act(Action::Settings);
+    /// Buttons in the top right corner of the library. Returns where they begin.
+    fn corner(&mut self, main: Rect) -> f32 {
+        let night = self.store.settings.night;
+        let named = main.w >= 600.0;
+        let mut x = main.right() - 14.0;
+        for (ic, s, tip, a, on) in [
+            (icon::SETTINGS, "", "Settings", Action::Settings, self.panel == Panel::Settings),
+            (icon::THEME, if named { "Theme" } else { "" }, "Theme and brightness", Action::Theme, self.panel == Panel::Theme),
+            (if night { icon::SUN } else { icon::MOON }, "", if night { "Switch to day" } else { "Switch to night" }, Action::Night, false),
+        ] {
+            let w = if s.is_empty() { 38.0 } else { 96.0 };
+            x -= w;
+            let r = rect(x, 26.0, w, 38.0);
+            x -= 4.0;
+            let k = id(("corner", a as u8));
+            if self.ui.button(&self.g, k, r, ic, s, on) {
+                self.act(a);
+            }
+            let t = self.with_key(a, tip);
+            self.ui.tip(k, r, t);
         }
-        self.ui.tip(id("gear"), r, "Settings");
+        x
+    }
+
+    fn with_key(&self, a: Action, s: &str) -> String {
+        let n = self.store.settings.keys.label(a);
+        if n.is_empty() { s.to_string() } else { format!("{s} ({n})") }
     }
 
     // ---- reader ----
@@ -385,18 +412,17 @@ impl App {
         let bar = rect(0.0, 0.0, w, TOP);
         self.g.fill(bar, p.page);
         self.g.fill(rect(0.0, TOP - self.g.hair(), w, self.g.hair()), p.line);
-        let wide = w >= 940.0;
+        let wide = w >= 1060.0;
         let mut l = bar.inset(8.0, 6.0);
-        let keys = |a: &App, k: Action, s: &str| {
-            let n = a.store.settings.keys.label(k);
-            if n.is_empty() { s.to_string() } else { format!("{s} ({n})") }
-        };
         // (icon, label, action, on, on the right)
         let marked = self.marked().is_some();
+        let night = self.store.settings.night;
         let left = [(icon::LIBRARY, "Library", Action::Library, false), (icon::CONTENTS, "Contents", Action::Contents, matches!(self.side, Side::Contents | Side::Bookmarks))];
         let right = [
             (icon::SETTINGS, "Settings", Action::Settings, self.panel == Panel::Settings),
             (if self.full { icon::UNFULL } else { icon::FULL }, "Full screen", Action::FullScreen, false),
+            (if night { icon::SUN } else { icon::MOON }, if night { "Switch to day" } else { "Switch to night" }, Action::Night, false),
+            (icon::THEME, "Theme", Action::Theme, self.panel == Panel::Theme),
             (icon::TEXT, "Text", Action::Text, self.panel == Panel::Text),
             (icon::LISTEN, "Listen", Action::Listen, self.speech.active() || self.panel == Panel::Listen),
             (icon::SCROLL, "Auto-scroll", Action::AutoScroll, self.auto.is_some()),
@@ -412,7 +438,7 @@ impl App {
             if self.ui.button(&self.g, k, r, ic, label, on) {
                 self.act(a);
             }
-            let t = keys(self, a, s);
+            let t = self.with_key(a, s);
             self.ui.tip(k, r, t);
         }
         if !self.history.is_empty() {
@@ -420,7 +446,7 @@ impl App {
             if self.ui.button(&self.g, id("back"), r, icon::BACK, if w >= 720.0 { "Back" } else { "" }, false) {
                 self.act(Action::GoBack);
             }
-            let t = keys(self, Action::GoBack, "Back to where you were");
+            let t = self.with_key(Action::GoBack, "Back to where you were");
             self.ui.tip(id("back"), r, t);
         }
         let fixed_only = self.book.as_ref().is_some_and(|b| b.view.fixed() && b.view.doc.res.pdf().is_none());
@@ -428,7 +454,7 @@ impl App {
             if fixed_only && matches!(a, Action::Listen | Action::Find) {
                 continue;
             }
-            let label = if wide && i > 1 { s } else { "" };
+            let label = if wide && i > 2 { s } else { "" };
             let bw = if label.is_empty() { 40.0 } else { self.ui.text(s, Font::Body, 200.0).w + 46.0 };
             if l.w < bw {
                 break;
@@ -442,7 +468,7 @@ impl App {
                 }
                 self.act(a);
             }
-            let t = keys(self, a, s);
+            let t = self.with_key(a, s);
             self.ui.tip(k, r, t);
         }
     }
@@ -830,6 +856,7 @@ impl App {
         let head = c.take_top(54.0);
         let title = match self.panel {
             Panel::Text => "Text",
+            Panel::Theme => "Theme",
             Panel::Listen => "Listen",
             _ => "Settings",
         };
@@ -846,13 +873,14 @@ impl App {
         let body = rect(c.x + 20.0, y, c.w - 40.0, 0.0);
         match self.panel {
             Panel::Text => self.text_panel(body, &mut y),
+            Panel::Theme => self.theme_panel(body, &mut y),
             Panel::Listen => self.listen_panel(body, &mut y),
             _ => self.settings_panel(body, &mut y),
         }
         self.ui.scroll_end(&self.g, list, c, y + off - c.y + 20.0);
     }
 
-    fn text_panel(&mut self, r: Rect, y: &mut f32) {
+    fn theme_panel(&mut self, r: Rect, y: &mut f32) {
         let p = self.pal;
         let l = self.store.settings.look.clone();
         let mut row = |h: f32| {
@@ -860,43 +888,41 @@ impl App {
             *y += h;
             c
         };
-        // Page colours.
-        let n = THEMES.len() + 1;
-        let cols = 4;
-        // The swatch keeps its label even when the chosen pair cannot be read.
+        let c = row(56.0);
+        let night = self.store.settings.night;
+        if let Some(i) = self.ui.segments(&self.g, id("night"), rect(c.x, c.y, c.w, 40.0), &["Day", "Night"], night as usize) {
+            return self.set_night(i == 1);
+        }
         let legible = |page: Color, ink: Color| if ink.contrast(page) >= 3.0 { ink } else { rgb(if page.is_dark() { 0xFFFFFF } else { 0 }) };
+        let cols = 4;
         let sw = (r.w - 10.0 * (cols - 1) as f32) / cols as f32;
-        let grid = row(2.0 * 52.0 + 14.0);
-        for i in 0..n {
+        let grid = row(2.0 * 76.0 + 6.0);
+        for i in 0..=THEMES.len() {
             let (page, ink, name) = THEMES.get(i).map_or((l.custom.0, l.custom.1, "Custom"), |t| (t.page, t.ink, t.name));
-            let c = rect(grid.x + (i % cols) as f32 * (sw + 10.0), grid.y + (i / cols) as f32 * 58.0, sw, 48.0);
+            let c = rect(grid.x + (i % cols) as f32 * (sw + 10.0), grid.y + (i / cols) as f32 * 76.0, sw, 48.0);
             let k = id(("theme", i));
-            let (hot, _, clicked) = self.ui.click(k, c);
+            let (hot, _, clicked) = self.ui.click(k, rect(c.x, c.y, c.w, 68.0));
             self.g.fill_round(c, 8.0, page);
             let on = l.theme == i;
-            self.g.stroke_round(
-                c,
-                8.0,
-                if on {
-                    p.accent
-                } else if hot {
-                    p.muted
-                } else {
-                    p.page.mix(p.ink, 0.25)
-                },
-                if on { 2.0 } else { self.g.hair().max(1.0) },
-            );
-            self.ui.label_center(&self.g, c, if i == CUSTOM { "Custom" } else { "Aa" }, if i == CUSTOM { Font::Small } else { Font::Title }, legible(page, ink));
+            let edge = if on {
+                p.accent
+            } else if hot {
+                p.muted
+            } else {
+                p.page.mix(p.ink, 0.25)
+            };
+            self.g.stroke_round(c, 8.0, edge, if on { 2.0 } else { self.g.hair().max(1.0) });
+            self.ui.label_center(&self.g, c, "Aa", Font::Title, legible(page, ink));
+            self.ui.label_center(&self.g, rect(c.x, c.bottom() + 2.0, c.w, 18.0), name, Font::Small, if on { p.accent } else { p.muted });
             if self.ui.ring && self.ui.focus == k {
                 self.g.stroke_round(c.inset(-3.0, -3.0), 11.0, p.accent, 2.0);
             }
-            self.ui.tip(k, c, name);
             if clicked {
                 self.look(|l| l.theme = i);
             }
         }
         if l.theme == CUSTOM {
-            let c = row(44.0);
+            let c = row(46.0);
             for (k, s, col) in [(true, "Page", l.custom.0), (false, "Text", l.custom.1)] {
                 let b = rect(c.x + if k { 0.0 } else { r.w / 2.0 + 5.0 }, c.y, r.w / 2.0 - 5.0, 34.0);
                 if self.ui.outline(&self.g, id(("custom", k)), b, s) {
@@ -909,16 +935,66 @@ impl App {
                 self.g.fill_round(rect(b.x + 10.0, b.y + 9.0, 16.0, 16.0), 4.0, col);
                 self.g.stroke_round(rect(b.x + 10.0, b.y + 9.0, 16.0, 16.0), 4.0, p.faint, self.g.hair());
             }
-        } else {
-            let c = row(50.0);
-            if let Some(v) = self.ui.slider(&self.g, id("contrast"), c, "Contrast", &pct(l.contrast), l.contrast, 0.4, 1.0, 0.05) {
-                self.look(|l| l.contrast = v);
+        }
+        type Set = fn(&mut Look, f32);
+        let sliders: [(&str, f32, f32, Set); 3] =
+            [("Brightness", l.brightness, LOW_BRIGHTNESS, |l, v| l.brightness = v), ("Contrast", l.contrast, 0.4, |l, v| l.contrast = v), ("Warmth", l.warmth, 0.0, |l, v| l.warmth = v)];
+        for (s, v, lo, set) in sliders {
+            // Custom colours are used exactly as picked.
+            if s == "Contrast" && l.theme == CUSTOM {
+                continue;
+            }
+            let c = row(52.0);
+            if let Some(v) = self.ui.slider(&self.g, id(("light", s)), c, s, &pct(v), v, lo, 1.0, 0.05) {
+                self.look(|l| set(l, v));
             }
         }
-        let c = row(58.0);
-        if let Some(v) = self.ui.slider(&self.g, id("warmth"), c, "Warmth", &pct(l.warmth), l.warmth, 0.0, 1.0, 0.05) {
-            self.look(|l| l.warmth = v);
+        if self.is_pdf_pages() {
+            let c = row(38.0);
+            if self.ui.toggle(&self.g, id("invert"), c, "Recolour PDF pages", l.invert) {
+                self.look(|l| l.invert = !l.invert);
+            }
         }
+        row(8.0);
+        let c = row(28.0);
+        self.ui.label(&self.g, c, "Switch by itself", Font::Strong, p.ink);
+        let modes = [AutoNight::Off, AutoNight::Windows, AutoNight::Hours];
+        let now = self.store.settings.auto_night;
+        let c = row(46.0);
+        if let Some(i) = self.ui.segments(&self.g, id("auto-night"), rect(c.x, c.y, c.w, 34.0), &["Off", "Windows", "By time"], modes.iter().position(|m| *m == now).unwrap_or(0)) {
+            self.store.settings.auto_night = modes[i];
+            self.settings_changed();
+        }
+        if now == AutoNight::Hours {
+            let (from, to) = self.store.settings.hours;
+            for (first, s, v) in [(true, "Night starts", from), (false, "Night ends", to)] {
+                let c = row(52.0);
+                if let Some(v) = self.ui.slider(&self.g, id(("hours", first)), c, s, &crate::shell::clock(v), v, 0.0, 23.75, 0.25) {
+                    let h = &mut self.store.settings.hours;
+                    if first {
+                        h.0 = v
+                    } else {
+                        h.1 = v
+                    }
+                    self.settings_changed();
+                }
+            }
+        }
+        row(6.0);
+        let c = row(36.0);
+        if self.ui.outline(&self.g, id("reset-light"), c, if night { "Reset night" } else { "Reset day" }) {
+            self.look(|l| l.set_light(if night { Light::night() } else { Light::day() }));
+        }
+    }
+
+    fn text_panel(&mut self, r: Rect, y: &mut f32) {
+        let p = self.pal;
+        let l = self.store.settings.look.clone();
+        let mut row = |h: f32| {
+            let c = rect(r.x, *y, r.w, h);
+            *y += h;
+            c
+        };
         let (fixed, pdf) = self.book.as_ref().map_or((false, false), |b| (b.view.fixed(), b.view.doc.res.pdf().is_some()));
         if !fixed {
             let c = row(44.0);
@@ -990,16 +1066,16 @@ impl App {
             if self.ui.toggle(&self.g, id("hyphenate"), c, "Hyphenate long words", l.hyphenate) {
                 self.look(|l| l.hyphenate = !l.hyphenate);
             }
-        } else if pdf {
-            let c = row(36.0);
-            if self.ui.toggle(&self.g, id("invert"), c, "Use my page colours", l.invert) {
-                self.look(|l| l.invert = !l.invert);
-            }
         }
         row(12.0);
         let c = row(36.0);
         if self.ui.outline(&self.g, id("reset"), c, "Reset text settings") {
-            self.look(|l| *l = Look::default());
+            // Colours have their own reset.
+            self.look(|l| {
+                let (light, invert) = (l.light(), l.invert);
+                *l = Look { invert, ..Look::default() };
+                l.set_light(light);
+            });
         }
     }
 
@@ -1024,7 +1100,8 @@ impl App {
     fn popup(&mut self) {
         let r = self.pop_at;
         let p = self.pal;
-        if self.pop == Pop::None || self.panel != Panel::Text {
+        let home = if self.pop == Pop::Fonts { Panel::Text } else { Panel::Theme };
+        if self.pop == Pop::None || self.panel != home {
             self.pop = Pop::None;
             return;
         }

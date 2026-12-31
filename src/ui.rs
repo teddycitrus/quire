@@ -84,6 +84,9 @@ pub mod icon {
     pub const OPEN: &str = "\u{E8E5}";
     pub const DELETE: &str = "\u{E74D}";
     pub const DOWNLOAD: &str = "\u{E896}";
+    pub const SUN: &str = "\u{E706}";
+    pub const MOON: &str = "\u{E708}";
+    pub const THEME: &str = "\u{E790}";
     pub const LEFT: &str = "\u{E76B}";
     pub const RIGHT: &str = "\u{E76C}";
 }
@@ -341,14 +344,17 @@ impl Ui {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = l.GetMetrics(&mut m);
+            // Taken before trimming, which changes how many lines are reported.
+            let line = m.height / m.lineCount.max(1) as f32;
+            let shown = if lines == 0 { m.lineCount } else { m.lineCount.min(lines) };
+            let h = line * shown as f32;
             if lines == 1 && m.width > max || lines > 1 && m.lineCount > lines {
                 if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(fmt) {
                     let _ = l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &sign);
                 }
-                let _ = l.SetMaxHeight(m.height / m.lineCount as f32 * lines as f32 + 0.5);
+                let _ = l.SetMaxHeight(h + 0.5);
                 let _ = l.GetMetrics(&mut m);
             }
-            let h = if lines > 1 { m.height / m.lineCount as f32 * m.lineCount.min(lines) as f32 } else { m.height };
             Txt { l, w: m.width.min(max), h }
         };
         self.cache.insert(key, Cached { t: t.clone(), used: frame });

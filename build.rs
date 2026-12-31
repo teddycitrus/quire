@@ -27,6 +27,8 @@ fn main() {
     // use the network, the MP3 decoder or the password store.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // The empty test program for main.rs uses none of them, which is fine.
+        println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
         for d in ["winhttp", "bcrypt", "mfplat", "mfreadwrite", "shlwapi", "api-ms-win-shcore-stream-winrt-l1-1-0"] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll");
         }

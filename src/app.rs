@@ -64,6 +64,7 @@ pub enum Side {
 pub enum Panel {
     None,
     Text,
+    Theme,
     Listen,
     Settings,
 }
@@ -151,6 +152,11 @@ pub struct App {
     pub hover_link: Option<u32>,
     pub menu_hit: u32,
     pub integrated: bool,
+    /// Set by the window. Stays false in tests so they do not depend on the PC.
+    pub windows_dark: bool,
+    /// What automatic switching last asked for. A choice made by hand holds until it
+    /// asks for something else.
+    asked: Option<bool>,
     /// Seconds until unsaved changes are written.
     save_in: Option<f32>,
     /// Seconds the oldest unsaved change has been waiting.
@@ -263,6 +269,8 @@ impl App {
             hover_link: None,
             menu_hit: 0,
             integrated: crate::shell::integrated(),
+            windows_dark: false,
+            asked: None,
             save_in: None,
             unsaved: None,
             save_settings: false,
@@ -505,6 +513,35 @@ impl App {
         self.settings_changed();
     }
 
+    /// Change between the day and night colours. Each side remembers its own.
+    pub fn set_night(&mut self, on: bool) {
+        let s = &mut self.store.settings;
+        if s.night == on {
+            return;
+        }
+        s.night = on;
+        let was = s.look.light();
+        s.look.set_light(std::mem::replace(&mut s.other, was));
+        self.pop = Pop::None;
+        self.look(|_| {});
+    }
+
+    /// Follow Windows or the clock.
+    pub fn auto_night(&mut self) {
+        let s = &self.store.settings;
+        let want = match s.auto_night {
+            AutoNight::Off => None,
+            AutoNight::Windows => Some(self.windows_dark),
+            AutoNight::Hours => Some(is_night(crate::shell::hour(), s.hours)),
+        };
+        if want != self.asked {
+            self.asked = want;
+            if let Some(on) = want {
+                self.set_night(on);
+            }
+        }
+    }
+
     pub fn page_area(&self) -> Rect {
         let (w, h) = self.g.size();
         // The transport bar gets its own space instead of covering the last lines.
@@ -720,6 +757,15 @@ impl App {
             Action::Settings => {
                 self.panel = if self.panel == Panel::Settings { Panel::None } else { Panel::Settings };
                 return;
+            }
+            Action::Theme => {
+                self.panel = if self.panel == Panel::Theme { Panel::None } else { Panel::Theme };
+                return;
+            }
+            Action::Night => {
+                let on = !self.store.settings.night;
+                self.set_night(on);
+                return self.toast(if on { "Night" } else { "Day" });
             }
             Action::NextTheme => {
                 return self.look(|l| l.theme = (l.theme + 1) % THEMES.len());
@@ -1071,12 +1117,17 @@ impl App {
         if self.full && self.idle < 2.5 {
             t = t.min(2.6 - self.idle);
         }
+        if self.store.settings.auto_night == AutoNight::Hours {
+            // A glance at the clock now and then also covers waking from sleep.
+            t = t.min(60.0);
+        }
         if t.is_finite() { (t * 1000.0).ceil().max(1.0) as u32 } else { u32::MAX }
     }
 
     /// Advance everything that depends on time.
     pub fn tick(&mut self, dt: f32) {
         self.idle += dt;
+        self.auto_night();
         if let Some(s) = &mut self.save_in {
             *s -= dt;
             let waited = self.unsaved.get_or_insert(0.0);
@@ -1188,6 +1239,11 @@ impl App {
     }
 }
 
+/// Night may run past midnight.
+pub fn is_night(hour: f32, (from, to): (f32, f32)) -> bool {
+    if from <= to { hour >= from && hour < to } else { hour >= from || hour < to }
+}
+
 /// Widgets that take typed text.
 pub const FIELDS: [&str; 4] = ["find", "key", "hex", "fonts"];
 
@@ -1255,6 +1311,15 @@ pub fn find_all(text: &[u16], q: &str, limit: usize) -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn night_can_cross_midnight() {
+        for (h, on) in [(20.9, false), (21.0, true), (23.9, true), (0.0, true), (6.9, true), (7.0, false), (12.0, false)] {
+            assert_eq!(is_night(h, (21.0, 7.0)), on, "{h}");
+        }
+        assert!(is_night(3.0, (1.0, 5.0)) && !is_night(23.0, (1.0, 5.0)));
+        assert!(!is_night(4.0, (8.0, 8.0)));
+    }
+
     #[test]
     fn searching_folds_case_accents_and_quotes() {
         let t: Vec<u16> = "Caf\u{e9} don\u{2019}t CAFE\nx".encode_utf16().collect();

@@ -510,6 +510,10 @@ impl Typesetter {
             let k = if b.data != NONE || verse { 0.5 } else { 1.0 };
             gap = gap.max(look.para(d) * em * k);
         }
+        if matches!(b.kind, Kind::Heading(_)) && prev.is_some_and(|p| !matches!(p.kind, Kind::Heading(_))) {
+            // Some books rely on headings being bold and leave no room above them.
+            gap = gap.max(em);
+        }
         if prev.is_some_and(|p| matches!(p.kind, Kind::Heading(_))) {
             gap = gap.max(em * 0.6);
         }

@@ -12,7 +12,6 @@ use std::sync::mpsc::{Sender, channel};
 use windows::Data::Pdf::*;
 use windows::Storage::Streams::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_COLOR_F;
-use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::WinRT::Pdf::{IPdfRendererNative, PDF_RENDER_PARAMS};
 use windows::Win32::System::WinRT::*;
@@ -89,9 +88,7 @@ impl Pdf {
         let (ready, opened) = channel();
         let path = p.to_path_buf();
         std::thread::Builder::new().name("pdf".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            crate::shell::com();
             let doc = match open(&path).and_then(|d| Ok((d.PageCount()?, d))) {
                 Ok((n, d)) => {
                     let _ = ready.send(Ok(n));

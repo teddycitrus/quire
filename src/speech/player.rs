@@ -168,9 +168,7 @@ impl Player {
         let s = Arc::new((Mutex::new(State { queue: VecDeque::new(), paused: false, quit: false, rate, epoch: 0, now: None, error: None }), Condvar::new()));
         let t = s.clone();
         let _ = std::thread::Builder::new().name("audio".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            crate::shell::com();
             if let Err(e) = run(&t) {
                 t.0.lock().unwrap().error = Some(format!("Sound could not be played: {}", e.message()));
             }

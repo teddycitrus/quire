@@ -177,6 +177,33 @@ fn unreadable_files_explain_themselves() {
     assert!(case("book.lit", b"ITOLITLS").contains("LIT"));
     assert!(case("prog.exe", &[0x4D, 0x5A, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0]).contains("not supported"));
     assert!(formats::open(&dir.join("missing.epub"), false).err().unwrap().to_string().contains("moved or deleted"));
+    // One book in a zip opens, a zip inside a zip inside a zip does not go on forever.
+    let zip = |name: &str, inner: &str, data: &[u8]| {
+        // The simplest valid archive: one stored entry.
+        let (n, crc) = (inner.as_bytes(), 0u32.to_le_bytes());
+        let size = (data.len() as u32).to_le_bytes();
+        let mut z = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0".to_vec();
+        z.extend([crc, size, size].concat());
+        z.extend((n.len() as u32).to_le_bytes());
+        z.extend([n, data].concat());
+        let at = z.len() as u32;
+        z.extend(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0");
+        z.extend([crc, size, size].concat());
+        z.extend((n.len() as u32).to_le_bytes());
+        z.extend([0; 14]);
+        z.extend(n);
+        let len = z.len() as u32 - at;
+        z.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        z.extend([len.to_le_bytes(), at.to_le_bytes()].concat());
+        z.extend([0, 0]);
+        std::fs::write(dir.join(name), &z).unwrap();
+        z
+    };
+    let once = zip("sent.zip", "book.rtf", &std::fs::read(sample("sample.rtf")).unwrap());
+    assert_eq!(formats::open(&dir.join("sent.zip"), false).unwrap().format, "RTF");
+    let twice = zip("twice.zip", "sent.epub", &once);
+    zip("thrice.zip", "twice.epub", &twice);
+    assert!(formats::open(&dir.join("thrice.zip"), false).is_err());
     // A misnamed file still opens, because contents decide.
     std::fs::copy(sample("sample.epub"), dir.join("wrong.mobi")).unwrap();
     assert_eq!(formats::open(&dir.join("wrong.mobi"), false).unwrap().format, "EPUB");

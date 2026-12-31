@@ -94,9 +94,7 @@ pub struct Speech {
 }
 
 fn work(rx: Receiver<Job>, tx: Sender<Made>, live: Arc<AtomicU64>, cache: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) {
-    unsafe {
-        let _ = ::windows::Win32::System::Com::CoInitializeEx(None, ::windows::Win32::System::Com::COINIT_MULTITHREADED);
-    }
+    crate::shell::com();
     let mut win: Option<windows::Engine> = None;
     let mut nat: Option<natural::Engine> = None;
     let mut tidied = false;
@@ -651,9 +649,7 @@ mod tests {
 
     #[test]
     fn windows_voice_makes_timed_audio() {
-        unsafe {
-            let _ = ::windows::Win32::System::Com::CoInitializeEx(None, ::windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
+        crate::shell::com();
         let v = windows::voices();
         let Some(v) = v.first() else { return };
         let mut e = windows::Engine::new().unwrap();
