@@ -103,7 +103,21 @@ pub struct Auto {
     /// Smoothed DIPs per character.
     pub rate: f32,
     pub carry: f32,
+    /// Set while the reader's own pace is being measured.
+    pub learn: Option<Learn>,
 }
+
+/// Times the reader's own presses to find out how long a block takes them.
+#[derive(Default)]
+pub struct Learn {
+    pub presses: usize,
+    /// Seconds since the last press.
+    since: f32,
+    gaps: Vec<f32>,
+}
+
+/// Presses needed before auto-scroll takes over: three gaps to average.
+pub const PRESSES: usize = 4;
 
 #[derive(Default)]
 pub struct Find {
@@ -131,6 +145,8 @@ pub struct App {
     pub hsv: (f32, f32, f32),
     pub glide: f32,
     pub auto: Option<Auto>,
+    /// Where new text begins after a jump, and how long the mark stays, 1 to 0.
+    pub mark: Option<(u32, f32)>,
     pub speech: Speech,
     pub find: Find,
     /// An API key being typed. Never stored here for longer than that.
@@ -154,9 +170,6 @@ pub struct App {
     pub integrated: bool,
     /// Set by the window. Stays false in tests so they do not depend on the PC.
     pub windows_dark: bool,
-    /// What automatic switching last asked for. A choice made by hand holds until it
-    /// asks for something else.
-    asked: Option<bool>,
     /// Seconds until unsaved changes are written.
     save_in: Option<f32>,
     /// Seconds the oldest unsaved change has been waiting.
@@ -172,6 +185,7 @@ pub const TOP: f32 = 48.0;
 pub const BOTTOM: f32 = 46.0;
 /// Height of the strip that holds the listening and auto-scroll controls.
 pub const DOCK: f32 = 64.0;
+pub const DOCK_AUTO: f32 = 108.0;
 pub const SIDE_W: f32 = 320.0;
 pub const PANEL_W: f32 = 340.0;
 
@@ -250,6 +264,7 @@ impl App {
             hsv: (0.0, 0.0, 0.0),
             glide: 0.0,
             auto: None,
+            mark: None,
             speech,
             find: Find::default(),
             key_text: String::new(),
@@ -270,7 +285,6 @@ impl App {
             menu_hit: 0,
             integrated: crate::shell::integrated(),
             windows_dark: false,
-            asked: None,
             save_in: None,
             unsaved: None,
             save_settings: false,
@@ -433,6 +447,7 @@ impl App {
         self.book = None;
         self.pics.clear();
         self.auto = None;
+        self.mark = None;
         self.sel = None;
         self.drag = None;
         self.glide = 0.0;
@@ -503,6 +518,26 @@ impl App {
 
     pub fn look(&mut self, f: impl FnOnce(&mut Look)) {
         f(&mut self.store.settings.look);
+        self.show_look();
+        self.settings_changed();
+    }
+
+    /// Another window may have changed the settings while this one was in the background.
+    pub fn sync_settings(&mut self) {
+        if self.save_settings {
+            return;
+        }
+        match self.store.sync_settings() {
+            Outside::Nothing => {}
+            Outside::Adopted => {
+                self.show_look();
+                self.speech.set_rate(self.store.settings.rate);
+            }
+            Outside::Outdated => self.settings_changed(),
+        }
+    }
+
+    fn show_look(&mut self) {
         self.pal = self.store.settings.look.palette();
         self.ui.p = self.pal;
         if let Some(b) = &mut self.book {
@@ -510,7 +545,7 @@ impl App {
             let pdf = b.view.doc.res.pdf().is_some();
             self.set_tint(pdf);
         }
-        self.settings_changed();
+        self.dirty = true;
     }
 
     /// Change between the day and night colours. Each side remembers its own.
@@ -520,10 +555,18 @@ impl App {
             return;
         }
         s.night = on;
+        s.chosen = crate::store::now();
         let was = s.look.light();
         s.look.set_light(std::mem::replace(&mut s.other, was));
         self.pop = Pop::None;
         self.look(|_| {});
+    }
+
+    pub fn set_auto_night(&mut self, how: AutoNight) {
+        let s = &mut self.store.settings;
+        (s.auto_night, s.asked) = (how, None);
+        self.settings_changed();
+        self.auto_night();
     }
 
     /// Follow Windows or the clock.
@@ -534,18 +577,31 @@ impl App {
             AutoNight::Windows => Some(self.windows_dark),
             AutoNight::Hours => Some(is_night(crate::shell::hour(), s.hours)),
         };
-        if want != self.asked {
-            self.asked = want;
+        let missed = s.auto_night == AutoNight::Hours && switched_since((crate::store::now() - s.chosen) / 3600.0, crate::shell::hour(), s.hours);
+        if want != s.asked || missed {
+            let s = &mut self.store.settings;
+            (s.asked, s.chosen) = (want, crate::store::now());
             if let Some(on) = want {
                 self.set_night(on);
             }
+            self.settings_changed();
+        }
+    }
+
+    pub fn dock_height(&self) -> f32 {
+        if self.speech.active() {
+            DOCK
+        } else if self.auto.is_some() {
+            DOCK_AUTO
+        } else {
+            0.0
         }
     }
 
     pub fn page_area(&self) -> Rect {
         let (w, h) = self.g.size();
         // The transport bar gets its own space instead of covering the last lines.
-        let dock = if self.speech.active() || self.auto.is_some() { DOCK } else { 0.0 };
+        let dock = self.dock_height();
         if self.full && self.side == Side::None && self.panel == Panel::None {
             return rect(0.0, 0.0, w, h - dock);
         }
@@ -824,6 +880,7 @@ impl App {
             Action::Narrower => self.look(|l| l.width = (l.width - 2.0).max(18.0)),
             Action::Layout => self.look(|l| l.paged = !l.paged),
             Action::AutoScroll => self.auto_scroll(),
+            Action::Step => self.next_block(),
             Action::Listen => self.listen(),
             Action::NextSentence => self.speech.skip(1),
             Action::PrevSentence => self.speech.skip(-1),
@@ -871,8 +928,106 @@ impl App {
             Some(_) => self.auto = None,
             None => {
                 self.speech.stop();
-                self.auto = Some(Auto { paused: false, left: 0.0, rate: 0.0, carry: 0.0 });
+                self.start_auto();
             }
+        }
+    }
+
+    fn start_auto(&mut self) {
+        let s = &self.store.settings;
+        let learn = (s.steps && s.step_secs.is_none()).then(Learn::default);
+        self.auto = Some(Auto { paused: false, left: 0.0, rate: 0.0, carry: 0.0, learn });
+    }
+
+    pub fn set_steps(&mut self, on: bool) {
+        self.store.settings.steps = on;
+        self.settings_changed();
+        self.start_auto();
+    }
+
+    /// Measure the reader's pace again.
+    pub fn learn_pace(&mut self) {
+        self.start_auto();
+        self.auto.as_mut().unwrap().learn = Some(Learn::default());
+        self.dirty = true;
+    }
+
+    /// Use a pace picked by hand.
+    pub fn set_pace(&mut self, secs: f32) {
+        self.store.settings.step_secs = Some(secs);
+        if let Some(a) = &mut self.auto {
+            (a.learn, a.left) = (None, secs);
+        }
+        self.settings_changed();
+    }
+
+    pub fn set_amount(&mut self, to: Amount) {
+        // A learned pace is per block, so it changes along with the size of the block.
+        let lines = |a: &App, m: Amount| {
+            let n = a.book.as_ref().map_or(20.0, |b| (b.view.area.h / (b.view.look.size * b.view.look.line)).max(4.0));
+            match m {
+                Amount::Lines => 4.0,
+                Amount::Half => (n / 2.0).max(1.0),
+                Amount::Screen => n,
+            }
+        };
+        let k = lines(self, to) / lines(self, self.store.settings.amount);
+        let s = &mut self.store.settings;
+        s.amount = to;
+        s.step_secs = s.step_secs.map(|t| (t * k).clamp(1.0, 600.0));
+        if let Some(a) = &mut self.auto {
+            a.left = 0.0;
+            if let Some(l) = &mut a.learn {
+                *l = Learn::default();
+            }
+        }
+        self.settings_changed();
+    }
+
+    /// Show the next block at once. Pressed a few times while reading, it also teaches
+    /// auto-scroll the reader's pace, which then takes over.
+    pub fn next_block(&mut self) {
+        if self.book.is_none() {
+            return;
+        }
+        if self.auto.is_none() {
+            self.speech.stop();
+            self.store.settings.steps = true;
+            self.learn_pace();
+        }
+        self.jump_block();
+        let Some(l) = self.auto.as_mut().and_then(|a| a.learn.as_mut()) else { return };
+        // Two quick presses are one decision, and a long break is not reading.
+        if l.presses > 0 && l.since < 0.4 {
+            return;
+        }
+        if l.since > 240.0 {
+            *l = Learn::default();
+        }
+        if l.presses > 0 {
+            l.gaps.push(l.since);
+        }
+        l.presses += 1;
+        l.since = 0.0;
+        if l.presses >= PRESSES {
+            let secs = l.gaps.iter().sum::<f32>() / l.gaps.len() as f32;
+            self.set_pace(secs.clamp(1.0, 600.0));
+            self.toast(format!("Moving on every {}", seconds(secs)));
+        }
+    }
+
+    fn jump_block(&mut self) {
+        let amount = self.store.settings.amount;
+        let Some(b) = &mut self.book else { return };
+        b.view.smooth = false;
+        let fresh = b.view.step(amount);
+        self.moved();
+        match fresh {
+            Some(p) => self.mark = Some((p, 1.0)),
+            None => self.auto = None,
+        }
+        if let Some(a) = &mut self.auto {
+            a.left = 0.0;
         }
     }
 
@@ -1029,6 +1184,9 @@ impl App {
             0x20 if !k.ctrl && !k.shift && self.speech.active() => return self.speech.toggle(),
             0x20 if !k.ctrl && !k.shift && self.auto.is_some() => {
                 let a = self.auto.as_mut().unwrap();
+                if a.learn.is_some() {
+                    return self.next_block();
+                }
                 a.paused = !a.paused;
                 return;
             }
@@ -1091,7 +1249,7 @@ impl App {
 
     /// Whether another frame should follow right away.
     pub fn moving(&self) -> bool {
-        self.dirty || self.ui.moving || self.glide != 0.0 || self.slide.is_some() || self.toast.is_some() && !self.full
+        self.dirty || self.mark.is_some() || self.ui.moving || self.glide != 0.0 || self.slide.is_some() || self.toast.is_some() && !self.full
     }
 
     /// Milliseconds the app can sleep when nothing is moving.
@@ -1103,7 +1261,9 @@ impl App {
         if let Some(a) = self.auto.as_ref().filter(|a| !a.paused) {
             // Exactly when the text has moved far enough to look different.
             let speed = self.store.settings.wpm * 6.0 / 60.0 * a.rate;
-            t = t.min(if self.book.as_ref().is_some_and(|b| b.view.look.paged) {
+            t = t.min(if a.learn.is_some() {
+                0.25
+            } else if self.store.settings.steps || self.book.as_ref().is_some_and(|b| b.view.look.paged) {
                 a.left.clamp(0.02, 5.0)
             } else if speed > 0.0 {
                 ((0.25 / self.g.scale - a.carry) / speed).clamp(0.004, 0.1)
@@ -1167,6 +1327,13 @@ impl App {
             self.touch();
             self.dirty = true;
         }
+        if let Some((_, t)) = &mut self.mark {
+            *t -= dt / 1.6;
+            if *t <= 0.0 {
+                self.mark = None;
+            }
+            self.dirty = true;
+        }
         self.run_auto(dt);
         if self.speech.tick(dt) {
             self.dirty = true;
@@ -1200,6 +1367,21 @@ impl App {
     fn run_auto(&mut self, dt: f32) {
         let (Some(a), Some(b)) = (&mut self.auto, &mut self.book) else { return };
         if a.paused || self.ui.input.down || self.pop != Pop::None {
+            return;
+        }
+        if self.store.settings.steps {
+            if let Some(l) = &mut a.learn {
+                l.since += dt;
+                return;
+            }
+            // Moving by hand starts the wait for the next block again.
+            if a.left <= 0.0 || self.glide != 0.0 {
+                a.left = self.store.settings.step_secs.unwrap_or(15.0);
+            }
+            a.left -= dt;
+            if a.left <= 0.0 {
+                self.jump_block();
+            }
             return;
         }
         // Six characters per word including the space.
@@ -1237,6 +1419,18 @@ impl App {
             self.dirty = true;
         }
     }
+}
+
+/// "8.5 seconds" or "24 seconds".
+pub fn seconds(s: f32) -> String {
+    if s < 10.0 { format!("{s:.1} seconds") } else { format!("{s:.0} seconds") }
+}
+
+/// Whether day or night began less than `ago` hours before `hour`, so that a choice made
+/// that long ago has run out, even if the program was closed in between.
+pub fn switched_since(ago: f64, hour: f32, hours: (f32, f32)) -> bool {
+    let began = if is_night(hour, hours) { hours.0 } else { hours.1 };
+    ago > (hour - began).rem_euclid(24.0) as f64
 }
 
 /// Night may run past midnight.
@@ -1311,6 +1505,16 @@ pub fn find_all(text: &[u16], q: &str, limit: usize) -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_choice_runs_out_at_the_next_switch() {
+        let h = (21.0, 7.0);
+        // It is 23:00. Night began two hours ago.
+        assert!(!switched_since(1.0, 23.0, h) && switched_since(3.0, 23.0, h));
+        // It is 6:00, nine hours into the night, and then 20:00, thirteen into the day.
+        assert!(!switched_since(8.0, 6.0, h) && switched_since(10.0, 6.0, h));
+        assert!(!switched_since(12.0, 20.0, h) && switched_since(14.0, 20.0, h));
+    }
+
     #[test]
     fn night_can_cross_midnight() {
         for (h, on) in [(20.9, false), (21.0, true), (23.9, true), (0.0, true), (6.9, true), (7.0, false), (12.0, false)] {

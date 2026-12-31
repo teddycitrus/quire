@@ -14,6 +14,8 @@ static SAVING: Mutex<()> = Mutex::new(());
 /// Background saves are numbered so an old one cannot overwrite a newer one.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// Settings on their way to the disk.
+static WRITING: AtomicU64 = AtomicU64::new(0);
 
 pub struct Dirs {
     /// Roams with the user: settings and library.
@@ -41,6 +43,15 @@ pub struct Voice {
     pub name: String,
 }
 
+/// How far one step of the auto-scroll moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Amount {
+    Lines,
+    Half,
+    Screen,
+}
+pub const AMOUNTS: [Amount; 3] = [Amount::Lines, Amount::Half, Amount::Screen];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AutoNight {
     Off,
@@ -57,11 +68,20 @@ pub struct Settings {
     pub night: bool,
     pub other: Light,
     pub auto_night: AutoNight,
+    /// What automatic switching last asked for, and when day or night was last chosen, by
+    /// it or by hand. A choice by hand holds until it asks for something else.
+    pub asked: Option<bool>,
+    pub chosen: f64,
     /// When night starts and ends, in hours.
     pub hours: (f32, f32),
     pub keys: Keymap,
     /// Auto-scroll speed in words per minute.
     pub wpm: f32,
+    /// Auto-scroll jumps a block at a time instead of gliding.
+    pub steps: bool,
+    pub amount: Amount,
+    /// Seconds between jumps, once chosen or learned from the reader.
+    pub step_secs: Option<f32>,
     pub voice: Option<Voice>,
     pub rate: f32,
     /// Which ElevenLabs model to pay for.
@@ -77,10 +97,15 @@ impl Default for Settings {
             night: false,
             other: Light::night(),
             auto_night: AutoNight::Windows,
+            asked: None,
+            chosen: 0.0,
             hours: (21.0, 7.0),
             look: Look::default(),
             keys: Keymap::default(),
             wpm: 220.0,
+            steps: false,
+            amount: Amount::Half,
+            step_secs: None,
             voice: None,
             rate: 1.0,
             eleven_model: String::new(),
@@ -114,6 +139,8 @@ pub struct Book {
 }
 
 pub struct Store {
+    /// The settings file as this window last read or wrote it.
+    seen: String,
     pub dirs: Dirs,
     pub settings: Settings,
     pub books: Vec<Book>,
@@ -218,10 +245,17 @@ fn settings(j: &Json) -> Settings {
     let f = |j: &Json, k: &str, d: f32, lo: f32, hi: f32| j.get(k).num().map_or(d, |v| (v as f32).clamp(lo, hi));
     let b = |j: &Json, k: &str, d: bool| j.get(k).bool().unwrap_or(d);
     let opt = |k: &str, hi: f32| l.get(k).num().map(|v| (v as f32).clamp(0.0, hi));
+    let mut day = light(j.get("day"), Light::day());
+    let mut dark = light(j.get("night"), Light::night());
+    let mut night = b(j, "night-on", false);
     // Before there was a night, the only colours were stored with the look.
-    let day = light(if *j.get("day") == Json::Null { l } else { j.get("day") }, Light::day());
-    let dark = light(j.get("night"), Light::night());
-    let night = b(j, "night-on", false);
+    if *j.get("day") == Json::Null && *l != Json::Null {
+        let old = light(l, Light::day());
+        let mut look = Look::default();
+        look.set_light(old);
+        night = look.colors().0.is_dark();
+        *(if night { &mut dark } else { &mut day }) = old;
+    }
     let mut look = Look {
         font: l.get("font").str().map_or(d.look.font.clone(), |s| s.into()),
         size: f(l, "size", d.look.size, 8.0, 96.0),
@@ -263,9 +297,18 @@ fn settings(j: &Json) -> Settings {
             Some("hours") => AutoNight::Hours,
             _ => AutoNight::Windows,
         },
+        asked: j.get("night-asked").bool(),
+        chosen: j.get("night-chosen").num().unwrap_or(0.0),
         hours: (f(j, "night-from", d.hours.0, 0.0, 23.75), f(j, "night-to", d.hours.1, 0.0, 23.75)),
         keys,
         wpm: f(j, "words-per-minute", d.wpm, 40.0, 1200.0),
+        steps: b(j, "auto-steps", d.steps),
+        amount: match j.get("step-amount").str() {
+            Some("lines") => Amount::Lines,
+            Some("screen") => Amount::Screen,
+            _ => Amount::Half,
+        },
+        step_secs: j.get("step-seconds").num().map(|v| (v as f32).clamp(1.0, 600.0)),
         voice: v.get("engine").str().map(|e| Voice { engine: e.into(), id: v.get("id").str().unwrap_or("").into(), name: v.get("name").str().unwrap_or("").into() }),
         rate: f(j, "speech-rate", d.rate, 0.5, 3.0),
         eleven_model: j.get("elevenlabs-model").str().unwrap_or("").into(),
@@ -315,10 +358,23 @@ fn settings_json(s: &Settings) -> Json {
             }
             .into(),
         ),
+        ("night-asked", s.asked.map_or(Json::Null, Json::from)),
+        ("night-chosen", s.chosen.into()),
         ("night-from", s.hours.0.into()),
         ("night-to", s.hours.1.into()),
         ("keys", Json::Obj(changed)),
         ("words-per-minute", s.wpm.into()),
+        ("auto-steps", s.steps.into()),
+        (
+            "step-amount",
+            match s.amount {
+                Amount::Lines => "lines",
+                Amount::Half => "half",
+                Amount::Screen => "screen",
+            }
+            .into(),
+        ),
+        ("step-seconds", opt(s.step_secs)),
         ("voice", s.voice.as_ref().map_or(Json::Null, |v| obj([("engine", v.engine.as_str().into()), ("id", v.id.as_str().into()), ("name", v.name.as_str().into())]))),
         ("speech-rate", s.rate.into()),
         ("elevenlabs-model", s.eleven_model.as_str().into()),
@@ -327,10 +383,54 @@ fn settings_json(s: &Settings) -> Json {
     ])
 }
 
+/// Write settings, keeping entries this version does not know. Otherwise an older copy of
+/// the program would erase what a newer one saved.
+fn write_settings(p: &Path, new: Json) {
+    let (Json::Obj(mut new), old) = (new, read(p)) else { return };
+    if let Json::Obj(old) = old {
+        for (k, v) in old {
+            if !new.iter().any(|n| n.0 == k) {
+                new.push((k, v));
+            }
+        }
+    }
+    let _ = write_atomic(p, &Json::Obj(new).text());
+}
+
+/// What another window did to the settings file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Outside {
+    Nothing,
+    /// Newer settings were taken over.
+    Adopted,
+    /// A version without day and night wrote it. Ours should be saved again.
+    Outdated,
+}
+
 impl Store {
+    /// Take over what another window saved, so that the last one closed does not undo it.
+    pub fn sync_settings(&mut self) -> Outside {
+        if WRITING.load(Ordering::SeqCst) > 0 {
+            return Outside::Nothing;
+        }
+        let Ok(text) = std::fs::read_to_string(self.dirs.data.join("settings.json")) else { return Outside::Nothing };
+        if text == self.seen {
+            return Outside::Nothing;
+        }
+        let Some(j) = Json::parse(&text) else { return Outside::Nothing };
+        self.seen = text;
+        if *j.get("night-on") == Json::Null {
+            return Outside::Outdated;
+        }
+        let window = self.settings.window;
+        self.settings = Settings { window, ..settings(&j) };
+        Outside::Adopted
+    }
+
     pub fn load(dirs: Dirs) -> Store {
         let settings = settings(&read(&dirs.data.join("settings.json")));
-        let mut s = Store { dirs, settings, books: Vec::new() };
+        let seen = std::fs::read_to_string(dirs.data.join("settings.json")).unwrap_or_default();
+        let mut s = Store { seen, dirs, settings, books: Vec::new() };
         s.reload_books();
         s
     }
@@ -340,9 +440,11 @@ impl Store {
         self.books.sort_by(|a, b| b.opened.total_cmp(&a.opened));
     }
 
-    pub fn save_settings(&self) {
+    pub fn save_settings(&mut self) {
         let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = write_atomic(&self.dirs.data.join("settings.json"), &settings_json(&self.settings).text());
+        let p = self.dirs.data.join("settings.json");
+        write_settings(&p, settings_json(&self.settings));
+        self.seen = std::fs::read_to_string(p).unwrap_or_default();
     }
 
     /// Write one book back. The file is read again first, because another window may have
@@ -368,7 +470,7 @@ impl Store {
         let (b, data, cache) = (b.clone(), self.dirs.data.clone(), self.dirs.cache.clone());
         let order = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
         std::thread::spawn(move || {
-            let mut s = Store { dirs: Dirs { data, cache }, settings: Settings::default(), books: Vec::new() };
+            let mut s = Store { seen: String::new(), dirs: Dirs { data, cache }, settings: Settings::default(), books: Vec::new() };
             let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
             // A newer save got here first.
             if DONE.fetch_max(order, Ordering::Relaxed) > order {
@@ -382,10 +484,12 @@ impl Store {
 
     /// Settings, also without waiting.
     pub fn save_settings_soon(&self) {
-        let (p, t) = (self.dirs.data.join("settings.json"), settings_json(&self.settings).text());
+        let (p, j) = (self.dirs.data.join("settings.json"), settings_json(&self.settings));
+        WRITING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = write_atomic(&p, &t);
+            write_settings(&p, j);
+            WRITING.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -439,7 +543,9 @@ mod tests {
         s.settings.night = true;
         s.settings.other.warmth = 0.2;
         s.settings.auto_night = AutoNight::Hours;
+        (s.settings.asked, s.settings.chosen) = (Some(false), 1798693322.0);
         s.settings.hours = (22.5, 6.25);
+        (s.settings.steps, s.settings.amount, s.settings.step_secs) = (true, Amount::Lines, Some(12.5));
         s.settings.keys.rebind(Action::Listen, Combo { vk: 0x51, ctrl: true, shift: false, alt: false });
         s.settings.voice = Some(Voice { engine: "windows".into(), id: "x".into(), name: "Zira \"US\"".into() });
         s.settings.window = Some((-8, 10, 900, 700, true));
@@ -453,6 +559,44 @@ mod tests {
         std::fs::write(s.dirs.data.join("settings.json"), "{ nope").unwrap();
         assert_eq!(Store::load(Dirs { data: s.dirs.data.clone(), cache: s.dirs.cache.clone() }).settings, Settings::default());
         let _ = std::fs::remove_dir_all(s.dirs.data.parent().unwrap());
+    }
+
+    #[test]
+    fn older_colours_go_where_they_belong() {
+        let read = |s: &str| settings(&Json::parse(s).unwrap());
+        // A dark page chosen before day and night existed becomes the night.
+        let s = read(r#"{"look": {"theme": 7, "custom-page": 0, "custom-ink": 4802889, "warmth": 1}}"#);
+        assert!(s.night && s.other == Light::day());
+        assert_eq!((s.look.theme, s.look.custom, s.look.warmth), (7, (rgb(0), rgb(0x494949)), 1.0));
+        // Its grey text was close to invisible. It is lifted, but not to white.
+        let p = s.look.palette();
+        assert!(p.text.contrast(p.page) >= crate::look::LEAST_CONTRAST && p.text.contrast(p.page) < 5.0, "{}", p.text.contrast(p.page));
+        let s = read(r#"{"look": {"theme": 2}}"#);
+        assert!(!s.night && s.look.theme == 2 && s.other == Light::night());
+    }
+
+    #[test]
+    fn two_windows_do_not_lose_colours() {
+        let d = temp("colours");
+        let open = || Store::load(Dirs { data: d.data.clone(), cache: d.cache.clone() });
+        let (mut a, mut b) = (open(), open());
+        a.settings.look.custom = (rgb(0x102030), rgb(0xE0D0C0));
+        a.settings.look.theme = CUSTOM;
+        a.settings.other.warmth = 0.9;
+        a.save_settings();
+        assert_eq!(b.sync_settings(), Outside::Adopted);
+        assert_eq!((b.settings.look.custom, b.settings.other.warmth), (a.settings.look.custom, 0.9));
+        assert_eq!(b.sync_settings(), Outside::Nothing);
+        b.save_settings();
+        // A version from before day and night existed writes over the file.
+        std::fs::write(d.data.join("settings.json"), r#"{"look": {"theme": 7, "custom-page": 0}, "later": 5}"#).unwrap();
+        assert_eq!(a.sync_settings(), Outside::Outdated);
+        assert_eq!(a.settings.look.custom.0, rgb(0x102030), "the presets are kept");
+        a.save_settings();
+        assert_eq!(open().settings.other.warmth, 0.9);
+        // Entries from a newer version stay in the file.
+        assert_eq!(read(&d.data.join("settings.json")).get("later").num(), Some(5.0));
+        let _ = std::fs::remove_dir_all(d.data.parent().unwrap());
     }
 
     #[test]

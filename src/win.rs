@@ -234,6 +234,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = SetForegroundWindow(h);
                 with(|a| a.drop_files(files));
             }
+            WM_ACTIVATE => {
+                if w.0 & 0xFFFF != 0 {
+                    with(|a| a.sync_settings());
+                }
+                return DefWindowProcW(h, m, w, l);
+            }
             WM_SETTINGCHANGE => {
                 let dark = shell::windows_dark();
                 with(|a| {

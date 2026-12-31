@@ -85,8 +85,10 @@ Direct2D. There is no browser inside.
   Press D to switch, or let it follow Windows or the clock. Seven themes, plus
   your own colours.
 * **Scroll or turn pages**, with two pages side by side on wide windows.
-* **Auto-scroll** at a speed set in words per minute, so dense pages move slower
-  than dialogue.
+* **Auto-scroll, smooth or in steps.** Smooth glides at a speed set in words per
+  minute. Steps keeps the page still, then jumps four lines, half a screen or a
+  full one. Press S a few times as you read and it carries on at your pace, or
+  set the seconds yourself.
 * **Read aloud** with every word highlighted, using Windows voices, natural
   voices that run on your PC, or your own ElevenLabs key.
 * **Find** ignores case, accents and curly quotes.
@@ -97,6 +99,7 @@ Direct2D. There is no browser inside.
 | | |
 | --- | --- |
 | ![Library](docs/library.png) | ![Text settings](docs/text.png) |
+| ![Night theme](docs/theme.png) | ![Auto-scroll in steps](docs/steps.png) |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -298,6 +301,7 @@ to change the text size.
 | Ctrl+F, F3 | Find, next result |
 | V | Switch between scrolling and pages |
 | A | Auto-scroll |
+| S | Next block, and learn the pace for steps |
 | L | Listen |
 | `,` and `.` | Previous or next sentence |
 | `-` and `=` | Slower or faster scrolling or speech |

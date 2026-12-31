@@ -9,6 +9,7 @@ use crate::gfx::{self, Gfx};
 use crate::hash::Map;
 use crate::look::{Look, Palette};
 use crate::pics::Pics;
+use crate::store::Amount;
 use crate::text::{Body, Laid, Typesetter};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -204,8 +205,12 @@ impl View {
             } else if col_h != self.col_h {
                 self.cache.retain(|_, l| !matches!(l.body, Body::Picture { .. }));
             }
+            // A bar opening below the text must not move the text.
+            let stay = !self.look.paged && !self.frags.is_empty() && (col, cols, gutter) == (self.col, self.cols, self.gutter);
             (self.col, self.cols, self.col_h, self.gutter) = (col, cols, col_h, gutter);
-            self.goto(self.anchor);
+            if !stay {
+                self.goto(self.anchor);
+            }
         }
         self.dirty = true;
     }
@@ -350,6 +355,41 @@ impl View {
             p = self.column_before(p);
         }
         p
+    }
+
+    /// Jump down by one block, all at once, with a whole line at the top. Returns the first
+    /// position that was not on screen before, or `None` at the end of the book.
+    pub fn step(&mut self, amount: Amount) -> Option<u32> {
+        self.compose();
+        if self.at_end() {
+            return None;
+        }
+        // After the last line of a paragraph, new text begins with the next paragraph.
+        let mut fresh = self.last_visible();
+        if let Some(b) = self.doc.blocks.iter().skip(self.doc.block_at(fresh)).find(|b| b.end > fresh) {
+            fresh = fresh.max(b.start);
+        }
+        if self.look.paged {
+            return self.turn(1).then_some(fresh);
+        }
+        let a = self.area;
+        // Top and bottom of every line on screen, measured from the top of the page.
+        let lines: Vec<(f32, f32)> = self.frags.iter().flat_map(|f| (f.l0..f.l1).map(|l| (f.origin() + f.laid.lines[l] - a.y, f.origin() + f.laid.lines[l + 1] - a.y))).collect();
+        let first = lines.iter().position(|l| l.0 > -2.0).unwrap_or(0);
+        let target = match amount {
+            Amount::Lines => lines.get(first + 4),
+            Amount::Half => lines[first..].iter().find(|l| l.0 >= a.h * 0.5),
+            // The first line that was cut off or not shown at all.
+            Amount::Screen => lines[first..].iter().find(|l| l.1 > a.h + 1.0),
+        };
+        let plain = match amount {
+            Amount::Lines if self.fixed() => a.h * 0.25,
+            Amount::Lines => self.look.size * self.look.line * 4.0,
+            Amount::Half => a.h * 0.5,
+            Amount::Screen => a.h * 0.92,
+        };
+        let far = target.map(|l| l.0).filter(|d| *d > 4.0 && !self.fixed()).unwrap_or(plain);
+        self.scroll(far).then_some(fresh)
     }
 
     /// First line of the column that ends right before `end`.

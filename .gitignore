@@ -1,5 +1,7 @@
 /target
 /.claude
 *.pdb
+# Palm books share the extension with debug symbols.
+!/tests/samples/*.pdb
 /graphify-out
 .env

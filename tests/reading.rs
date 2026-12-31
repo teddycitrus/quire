@@ -407,6 +407,116 @@ fn day_and_night_keep_their_own_settings() {
     a.windows_dark = true;
     a.tick(0.02);
     assert!(a.store.settings.night);
+
+    // A choice made by hand is still there after a restart.
+    press(&mut a, b'D' as u16);
+    a.save_now();
+    drop(a);
+    let mut a = App::new(gfx(), Store::load(dirs()), Arc::new(|| {})).unwrap();
+    a.windows_dark = true;
+    a.tick(0.02);
+    assert!(!a.store.settings.night, "restarting undid the choice");
+    // By time, yesterday's choice has run out.
+    a.store.settings.hours = (0.0, 23.99);
+    a.set_auto_night(AutoNight::Hours);
+    assert!(a.store.settings.night);
+    press(&mut a, b'D' as u16);
+    a.tick(0.02);
+    assert!(!a.store.settings.night);
+    a.store.settings.chosen -= 86400.0;
+    a.tick(0.02);
+    assert!(a.store.settings.night, "a day later it did not switch");
     drop(a);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn steps_learn_the_readers_pace_and_stay_still_between() {
+    let root = std::env::temp_dir().join(format!("quire-steps-{}", std::process::id()));
+    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    let run = |a: &mut App, secs: f32| {
+        for _ in 0..(secs * 20.0).round() as u32 {
+            a.tick(0.05);
+            a.frame(0.05);
+        }
+    };
+    a.open(sample("sample.epub"));
+    while a.loading.is_some() {
+        run(&mut a, 0.1);
+    }
+    let s_key = Ev::Key(Combo { vk: b'S' as u16, ctrl: false, shift: false, alt: false });
+    let place = |a: &mut App| {
+        let v = &mut a.book.as_mut().unwrap().view;
+        v.compose();
+        (v.anchor, v.frags[0].block, v.frags[0].y)
+    };
+    // Four presses, 6, 8 and 10 seconds apart. A double tap moves on but is not timed.
+    a.event(s_key);
+    assert!(a.auto.as_ref().unwrap().learn.is_some());
+    run(&mut a, 0.2);
+    a.event(s_key);
+    assert_eq!(a.auto.as_ref().unwrap().learn.as_ref().unwrap().presses, 1);
+    for gap in [6.0, 8.0, 10.0] {
+        assert!(a.store.settings.step_secs.is_none());
+        let before = place(&mut a);
+        run(&mut a, gap);
+        assert_eq!(place(&mut a), before, "nothing moves while the pace is being learned");
+        a.event(s_key);
+        assert!(place(&mut a).0 > before.0);
+    }
+    let pace = a.store.settings.step_secs.expect("learned");
+    assert!((pace - 8.0).abs() < 0.3, "average of 6, 8 and 10 is not {pace}");
+    // Now it goes on alone: still for the whole wait, then one jump, no gliding.
+    for _ in 0..3 {
+        let before = place(&mut a);
+        run(&mut a, pace - 0.4);
+        assert_eq!(place(&mut a), before, "it moved before its time");
+        run(&mut a, 0.6);
+        let after = place(&mut a);
+        assert!(after.0 > before.0, "it did not move on");
+        run(&mut a, 0.3);
+        assert_eq!(place(&mut a), after, "it kept sliding");
+        a.auto.as_mut().unwrap().left = pace;
+    }
+    // Pausing holds, a pace by hand is used as is, and it stops at the end of the book.
+    a.event(Ev::Key(Combo { vk: 0x20, ctrl: false, shift: false, alt: false }));
+    let held = place(&mut a);
+    run(&mut a, 20.0);
+    assert_eq!(place(&mut a), held);
+    a.event(Ev::Key(Combo { vk: 0x20, ctrl: false, shift: false, alt: false }));
+    a.set_pace(2.0);
+    run(&mut a, 600.0);
+    assert!(a.auto.is_none() && a.book.as_mut().unwrap().view.at_end());
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_full_step_never_skips_or_cuts_a_line() {
+    let g = gfx();
+    for amount in AMOUNTS {
+        let mut v = view(&g, "sample.epub", Look::default(), 700.0, 610.0);
+        v.goto(0);
+        v.compose();
+        let mut seen = v.last_visible();
+        let mut n = 0;
+        while let Some(fresh) = v.step(amount) {
+            v.compose();
+            let next = v.doc.blocks.iter().find(|b| b.end > seen).map(|b| seen.max(b.start));
+            assert_eq!(Some(fresh), next, "{amount:?}: the mark is not on the first new line");
+            assert!(v.first_visible() <= fresh, "{amount:?} skipped from {fresh} to {}", v.first_visible());
+            // No line is cut by the top edge, except inside a tall picture or at the end.
+            let y = v.area.y;
+            let cut = v.frags.iter().filter(|f| v.doc.blocks[f.block as usize].kind != quire::doc::Kind::Image).any(|f| {
+                let o = f.y - f.laid.lines[f.l0] - y;
+                (f.l0..f.l1).any(|l| o + f.laid.lines[l] < -2.0 && o + f.laid.lines[l + 1] > 4.0)
+            });
+            assert!(!cut || v.at_end(), "{amount:?}: a line is cut at the top after {n} steps");
+            seen = v.last_visible();
+            n += 1;
+            assert!(n < 3000);
+        }
+        assert!(v.at_end() && n > 3, "{amount:?} took {n} steps");
+    }
 }

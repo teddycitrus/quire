@@ -82,6 +82,8 @@ impl Light {
 }
 
 pub const LOW_BRIGHTNESS: f32 = 0.35;
+/// Book text is moved away from the page colour until it reaches this.
+pub const LEAST_CONTRAST: f32 = 3.0;
 
 pub struct Theme {
     pub name: &'static str,
@@ -105,7 +107,7 @@ pub const CUSTOM: usize = THEMES.len();
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub page: Color,
-    /// Book text, exactly as chosen.
+    /// Book text as chosen, unless it would vanish into the page.
     pub text: Color,
     /// Everything around the page. Always legible, even when the reader picks a text
     /// colour that is not, so the way back can be found.
@@ -145,10 +147,10 @@ impl Look {
     }
 
     pub fn palette(&self) -> Palette {
-        let (page, text) = self.colors();
+        let (page, chosen) = self.colors();
         let dark = page.is_dark();
-        let ink = if text.contrast(page) >= 4.5 {
-            text
+        let ink = if chosen.contrast(page) >= 4.5 {
+            chosen
         } else if rgb(0).contrast(page) > rgb(0xFFFFFF).contrast(page) {
             rgb(0)
         } else {
@@ -163,6 +165,8 @@ impl Look {
             }
             accent = accent.mix(far, 0.12);
         }
+        // Only as far as needed, so dim text for a dark room does not turn bright white.
+        let text = (0..=20).map(|i| chosen.mix(ink, i as f32 / 20.0)).find(|c| c.contrast(page) >= LEAST_CONTRAST).unwrap_or(ink);
         let muted = (66..=100).step_by(4).map(|t| page.mix(ink, t as f32 / 100.0)).find(|c| c.contrast(page) >= 4.5).unwrap_or(ink);
         let on = |c: Color| if c.contrast(rgb(0xFFFFFF)) >= 4.5 { rgb(0xFFFFFF) } else { rgb(0x16120F) };
         Palette {
@@ -205,7 +209,10 @@ mod tests {
         for page in [0x000000, 0x2A2820, 0x777777, 0x808080, 0xFF0000, 0x00FF00, 0xFFFF00, 0xFFFFFF, 0x3366CC] {
             for text in [0x000000, 0x2A2A28, page, 0x888888, 0xFFFFFF] {
                 let p = Look { theme: CUSTOM, custom: (rgb(page), rgb(text)), ..Look::default() }.palette();
-                assert_eq!(p.text, rgb(text));
+                if rgb(text).contrast(rgb(page)) >= LEAST_CONTRAST {
+                    assert_eq!(p.text, rgb(text));
+                }
+                assert!(p.text.contrast(p.page) >= LEAST_CONTRAST, "text {text:06X} vanishes on {page:06X}");
                 for (what, c, on) in [("ink", p.ink, p.page), ("muted", p.muted, p.page), ("button", p.on_accent, p.accent)] {
                     assert!(c.contrast(on) >= 4.4, "{what} on {page:06X} with {text:06X}: {}", c.contrast(on));
                 }

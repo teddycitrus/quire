@@ -5,7 +5,7 @@ use crate::doc::*;
 use crate::geom::*;
 use crate::keys::*;
 use crate::look::*;
-use crate::store::{AutoNight, Voice};
+use crate::store::{AMOUNTS, AutoNight, Voice};
 use crate::ui::*;
 use crate::view::Marks;
 
@@ -270,7 +270,7 @@ impl App {
 
     fn page(&mut self, area: Rect) {
         self.page_input(area);
-        let auto = self.auto.as_ref().is_some_and(|a| !a.paused);
+        let auto = !self.store.settings.steps && self.auto.as_ref().is_some_and(|a| !a.paused);
         let slide = self.slide;
         let Some(b) = &mut self.book else { return };
         b.view.smooth = auto;
@@ -300,6 +300,15 @@ impl App {
             self.g.unclip();
         } else {
             b.view.draw(&self.g, &self.pal, &mut self.pics, &m, auto);
+        }
+        // A bar beside the first new line, so the eye finds its place after a jump.
+        if let Some((pos, t)) = self.mark
+            && let Some((y0, y1)) = b.view.line_y(pos)
+            && y0 > area.y + 8.0
+            && !b.view.fixed()
+        {
+            let x = area.x + (area.w - b.view.col) / 2.0 - 14.0;
+            self.g.fill_round(rect(x, y0 + 4.0, 3.0, y1 - y0 - 8.0), 1.5, self.pal.accent.alpha((t * 2.0).min(1.0)));
         }
     }
 
@@ -539,12 +548,12 @@ impl App {
         let w = if self.speech.active() {
             456.0
         } else if self.auto.is_some() {
-            400.0
+            560.0
         } else {
             return Rect::default();
         };
         let w = f32::min(w, area.w - 16.0);
-        rect((area.cx() - w / 2.0).round(), area.bottom() + 6.0, w, 52.0)
+        rect((area.cx() - w / 2.0).round(), area.bottom() + 6.0, w, self.dock_height() - 12.0)
     }
 
     fn dock(&mut self, r: Rect) {
@@ -590,29 +599,85 @@ impl App {
                 self.dirty = true;
             }
             self.ui.tip(i, c, "Voices");
-        } else if let Some(a) = &mut self.auto {
-            let b = c.take_left(38.0);
-            let ic = if a.paused { icon::PLAY } else { icon::PAUSE };
-            if self.ui.button(&self.g, id("auto-play"), b, ic, "", false) {
-                a.paused = !a.paused;
-                self.dirty = true;
-            }
-            let close = c.take_right(38.0);
-            if self.ui.button(&self.g, id("auto-close"), close, icon::CLOSE, "", false) {
-                self.auto = None;
-                self.dirty = true;
-            }
-            self.ui.tip(id("auto-close"), close, "Stop");
+        } else if self.auto.is_some() {
+            self.auto_dock(c);
+        }
+    }
+
+    fn auto_dock(&mut self, mut c: Rect) {
+        let p = self.pal;
+        let steps = self.store.settings.steps;
+        let (paused, learning) = self.auto.as_ref().map_or((false, None), |a| (a.paused, a.learn.as_ref().map(|l| l.presses)));
+        let mut top = c.take_top(38.0);
+        c.take_top(6.0);
+        let b = top.take_left(38.0);
+        if self.ui.button(&self.g, id("auto-play"), b, if paused { icon::PLAY } else { icon::PAUSE }, "", false)
+            && let Some(a) = &mut self.auto
+        {
+            a.paused = !a.paused;
+            self.dirty = true;
+        }
+        let close = top.take_right(38.0);
+        if self.ui.button(&self.g, id("auto-close"), close, icon::CLOSE, "", false) {
+            self.auto = None;
+            self.dirty = true;
+            return;
+        }
+        self.ui.tip(id("auto-close"), close, "Stop");
+        top.take_left(6.0);
+        let modes = top.take_left(170.0);
+        if let Some(i) = self.ui.segments(&self.g, id("auto-mode"), modes.inset(0.0, 2.0), &["Smooth", "Steps"], steps as usize) {
+            return self.set_steps(i == 1);
+        }
+        top.take_left(8.0);
+        top.take_right(6.0);
+        let mut low = c.take_top(34.0);
+        if !steps {
             let wpm = self.store.settings.wpm;
-            let v = c.take_right(126.0);
-            self.ui.label_center(&self.g, v, &format!("{wpm:.0} words/min"), Font::Body, p.ink);
-            let track = rect(c.x + 8.0, c.y + 9.0, c.w - 12.0, 20.0);
+            let v = low.take_right(120.0);
+            self.ui.label_right(&self.g, v.inset(6.0, 0.0), &format!("{wpm:.0} words/min"), Font::Body, p.ink);
+            let track = rect(low.x + 6.0, low.y + 7.0, low.w - 12.0, 20.0);
             if let Some(v) = self.ui.track(&self.g, id("wpm"), track, wpm, 60.0, 700.0, 10.0) {
                 self.store.settings.wpm = v;
                 self.settings_changed();
             }
             self.ui.tip(id("wpm"), track, "Speed");
+            return;
         }
+        let key = self.store.settings.keys.label(Action::Step);
+        let next = top.inset(0.0, 2.0);
+        let hit = match learning {
+            Some(n) => self.ui.primary(&self.g, id("next-block"), next, &format!("Press {key} as you read ({n} of {PRESSES})")),
+            None => self.ui.outline(&self.g, id("next-block"), next, &format!("Next block ({key})")),
+        };
+        if hit {
+            return self.next_block();
+        }
+        // Pages always turn whole, so there is nothing to choose there.
+        if !self.store.settings.look.paged {
+            let now = AMOUNTS.iter().position(|a| *a == self.store.settings.amount).unwrap_or(1);
+            let r = low.take_left((low.w * 0.4).min(214.0));
+            if let Some(i) = self.ui.segments(&self.g, id("amount"), r, &["4 lines", "Half", "Full"], now) {
+                self.set_amount(AMOUNTS[i]);
+            }
+            low.take_left(8.0);
+        }
+        let again = low.take_right(if low.w > 280.0 { 104.0 } else { 0.0 });
+        if again.w > 0.0 {
+            if self.ui.button(&self.g, id("learn"), again, "", "Learn pace", learning.is_some()) {
+                self.learn_pace();
+            }
+            self.ui.tip(id("learn"), again, "Set the pace from how fast you read");
+        }
+        let secs = self.store.settings.step_secs;
+        let v = low.take_right(52.0);
+        let shown = if learning.is_some() { "...".to_string() } else { secs.map_or(String::new(), |s| if s < 10.0 { format!("{s:.1} s") } else { format!("{s:.0} s") }) };
+        self.ui.label_center(&self.g, v, &shown, Font::Body, p.ink);
+        let track = rect(low.x + 4.0, low.y + 7.0, (low.w - 8.0).max(20.0), 20.0);
+        if let Some(v) = self.ui.track(&self.g, id("pace"), track, secs.unwrap_or(15.0), 2.0, 120.0, 1.0) {
+            self.set_pace(v);
+        }
+        self.ui.tip(id("pace"), track, "Seconds per block");
     }
 
     // ---- left side ----
@@ -962,8 +1027,7 @@ impl App {
         let now = self.store.settings.auto_night;
         let c = row(46.0);
         if let Some(i) = self.ui.segments(&self.g, id("auto-night"), rect(c.x, c.y, c.w, 34.0), &["Off", "Windows", "By time"], modes.iter().position(|m| *m == now).unwrap_or(0)) {
-            self.store.settings.auto_night = modes[i];
-            self.settings_changed();
+            self.set_auto_night(modes[i]);
         }
         if now == AutoNight::Hours {
             let (from, to) = self.store.settings.hours;
@@ -1194,7 +1258,13 @@ impl App {
                 self.ui.label_right(
                     &self.g,
                     foot,
-                    &if ratio < 4.5 { format!("Hard to read ({ratio:.1})") } else { format!("Contrast {ratio:.1}") },
+                    &if ratio < LEAST_CONTRAST {
+                        "Too similar, text adjusted".to_string()
+                    } else if ratio < 4.5 {
+                        format!("Hard to read ({ratio:.1})")
+                    } else {
+                        format!("Contrast {ratio:.1}")
+                    },
                     Font::Small,
                     if ratio < 4.5 { p.accent } else { p.muted },
                 );
@@ -1418,7 +1488,7 @@ impl App {
         if let Some((s, left)) = self.toast.clone() {
             let t = self.ui.text(&s, Font::Body, w - 60.0);
             let a = (left * 5.0).clamp(0.0, 1.0);
-            let up = if self.dock_rect(self.page_area()).w > 0.0 { DOCK } else { 0.0 };
+            let up = self.dock_height();
             let r = rect(((w - t.w) / 2.0 - 18.0).round(), h - BOTTOM - 52.0 - up, t.w + 36.0, 38.0);
             self.g.fill_round(r, 19.0, p.ink.alpha(a));
             self.g.text(&t.l, r.x + 18.0, self.g.snap(r.y + (r.h - t.h) / 2.0), p.page.alpha(a));
