@@ -1,9 +1,11 @@
 //! Drives the whole app without a window, from a script on standard input.
 //! Commands: open F | wait | move X Y | click X Y | dbl X Y | drag X Y X2 Y2 | wheel N |
 //! right X Y | key [ctrl+][shift+][alt+]NAME | type TEXT | run SECONDS | size W H [SCALE] |
-//! shot FILE | state | drop F;F
+//! shot FILE | state | drop F;F | film DIR | glide X Y SECONDS
+//! After film, every third frame is saved, with the pointer's place in pointer.txt.
 use quire::{app::*, gfx::*, keys::Combo, store::*};
-use std::io::BufRead;
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,17 +38,44 @@ fn combo(s: &str) -> Combo {
     k
 }
 
+struct Film {
+    dir: String,
+    log: std::fs::File,
+    n: usize,
+    click: bool,
+}
+
 fn main() {
     let data = std::env::args().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("quire-drive-{}", std::process::id())));
     let store = Store::load(Dirs { data: data.join("d"), cache: data.join("c") });
     let g = Gfx::new(None, dwrite().unwrap(), (1740, 1200), 1.5).unwrap();
     let mut a = App::new(g, store, Arc::new(|| {})).unwrap();
-    let frame = |a: &mut App| {
+    let film: RefCell<Option<Film>> = RefCell::new(None);
+    let at = Cell::new((0.0f32, 0.0f32));
+    let step = |a: &mut App| {
         a.tick(1.0 / 60.0);
         a.frame(1.0 / 60.0);
         assert!(!a.is_lost());
     };
+    let frame = |a: &mut App| {
+        step(a);
+        if let Some(f) = &mut *film.borrow_mut() {
+            if f.n % 3 == 0 {
+                a.g.save_png(&format!("{}/{:04}.png", f.dir, f.n / 3)).unwrap();
+                writeln!(f.log, "{} {} {}", at.get().0, at.get().1, std::mem::take(&mut f.click) as u8).unwrap();
+            }
+            f.n += 1;
+        }
+    };
     let settle = |a: &mut App| {
+        // On film, waiting is up to the script, and loading is not shown.
+        if film.borrow().is_some() {
+            while a.loading.is_some() || a.importing || a.pics.busy() {
+                step(a);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
         for _ in 0..400 {
             frame(a);
             if !a.moving() && a.loading.is_none() && !a.importing && !a.pics.busy() {
@@ -80,10 +109,29 @@ fn main() {
                 settle(&mut a);
             }
             "move" => {
+                at.set((n[0], n[1]));
                 a.event(Ev::Move(n[0], n[1]));
                 settle(&mut a);
             }
+            "film" => {
+                std::fs::create_dir_all(r).unwrap();
+                *film.borrow_mut() = Some(Film { dir: r.into(), log: std::fs::File::create(format!("{r}/pointer.txt")).unwrap(), n: 0, click: false });
+            }
+            "glide" => {
+                let (from, frames) = (at.get(), (n[2] * 60.0) as u32);
+                for i in 1..=frames {
+                    let t = i as f32 / frames as f32;
+                    let t = t * t * (3.0 - 2.0 * t);
+                    at.set((from.0 + (n[0] - from.0) * t, from.1 + (n[1] - from.1) * t));
+                    a.event(Ev::Move(at.get().0, at.get().1));
+                    frame(&mut a);
+                }
+            }
             "click" | "dbl" => {
+                at.set((n[0], n[1]));
+                if let Some(f) = &mut *film.borrow_mut() {
+                    f.click = true;
+                }
                 a.event(Ev::Move(n[0], n[1]));
                 for k in 1..=if c == "dbl" { 2 } else { 1 } {
                     a.event(Ev::Down { clicks: k, shift: false });

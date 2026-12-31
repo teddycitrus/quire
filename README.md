@@ -72,7 +72,7 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-![Quire reading a book aloud](docs/listen.png)
+<img width="800" alt="Quire demo: opening a book from the library, trying a theme, switching to night and auto-scrolling in steps" src="docs/demo.gif" />
 
 Windows has no built-in way to open most e-books. Quire opens them all in one
 small program: a single 4 MB file with no installer, no account and no
@@ -312,6 +312,8 @@ to change the text size.
 All of them can be changed in Settings: click an action, then press a key.
 
 ### Listening
+
+![Quire reading a book aloud](docs/listen.png)
 
 | Voice | Cost | Setup |
 | --- | --- | --- |
