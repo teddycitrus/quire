@@ -949,6 +949,9 @@ mod tests {
         assert_eq!(d.blocks.iter().map(|b| b.kind).collect::<Vec<_>>(), [Kind::Row, Kind::Row, Kind::Para]);
         assert_eq!(d.string(d.cells[3].start, d.cells[3].end), "two\nthree");
         assert_eq!(d.tables.len(), 1);
+        // Sloppy tables: stray text in a row, rows without cells, cells without rows.
+        let d = doc("<table><tr>stray<td>a</td><td>b</td></tr><tr></tr><tr><p>x</p></tr><td>c</td><td>d</td></table>end");
+        assert_eq!(lines(&d), ["stray", "a\tb", "x", "c\td", "end"]);
         // A one-column table is just layout.
         let d = doc("<table><tr><td>one</td></tr><tr><td><p>two</p><p>three</p></td></tr></table>");
         assert_eq!(lines(&d), ["one", "two", "three"]);

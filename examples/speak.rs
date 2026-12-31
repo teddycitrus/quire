@@ -1,4 +1,4 @@
-//! Makes speech with one engine and writes WAV files. Usage: speak CACHE ENGINE VOICE OUT TEXT [LANG]
+//! Makes speech with one engine and writes WAV files. Usage: speak CACHE ENGINE VOICE OUT TEXT [LANG], or speak CACHE install
 use quire::speech::*;
 use std::time::Instant;
 fn main() {
@@ -8,6 +8,17 @@ fn main() {
     }
     let cache = std::path::Path::new(&a[1]);
     let t = Instant::now();
+    if a[2] == "install" {
+        let mut last = 0;
+        let r = natural::install(cache, |p| {
+            if (p * 10.0) as u32 != last {
+                last = (p * 10.0) as u32;
+                println!("{:>3.0}% {:?}", p * 100.0, t.elapsed());
+            }
+            true
+        });
+        return println!("{r:?}, installed: {}", natural::installed(cache));
+    }
     let lang = a.get(6).map_or("en", |l| l);
     let c = match a[2].as_str() {
         "natural" => {

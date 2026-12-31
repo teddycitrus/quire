@@ -9,6 +9,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
+/// A hyphen and the places it goes.
+pub type Dashes = (IDWriteTextLayout, Box<[(f32, f32)]>);
+
 /// A run of laid out text: a paragraph, or one table cell.
 pub struct Part {
     pub layout: IDWriteTextLayout,
@@ -26,7 +29,7 @@ pub struct Part {
     pub pics: Box<[(u32, u32, f32, f32)]>,
     /// Hyphens to draw at line ends. DirectWrite breaks at soft hyphens but never shows
     /// them, so they are drawn separately and hang slightly into the margin.
-    pub dashes: Option<(IDWriteTextLayout, Box<[(f32, f32)]>)>,
+    pub dashes: Option<Dashes>,
 }
 
 impl Part {
@@ -268,7 +271,6 @@ impl Typesetter {
     }
 
     /// Lay out `start..end` of block `i` in a column `w` wide.
-    #[allow(clippy::too_many_arguments)]
     fn part(&mut self, d: &Doc, look: &Look, i: usize, start: u32, end: u32, x: f32, w: f32, indent: f32, bold: bool, pic: &dyn Fn(u32) -> (f32, f32)) -> Result<Part> {
         let b = &d.blocks[i];
         let size = look.size * b.scale as f32 / SCALE_ONE as f32;
@@ -322,7 +324,8 @@ impl Typesetter {
             }
         }
         let text: &[u16] = if self.text.is_empty() { src } else { &self.text };
-        let mut part = unsafe { Part { layout: self.dw.CreateTextLayout(text, &self.format, w.max(8.0), 1e7)?, x, y: 0.0, h: f32::MAX, w, start, end, shy: shy.into(), pics: Box::default(), dashes: None } };
+        let mut part =
+            unsafe { Part { layout: self.dw.CreateTextLayout(text, &self.format, w.max(8.0), 1e7)?, x, y: 0.0, h: f32::MAX, w, start, end, shy: shy.into(), pics: Box::default(), dashes: None } };
         let l = &part.layout;
         let mut pics: Vec<(u32, u32, f32, f32)> = Vec::new();
         unsafe {
@@ -423,7 +426,7 @@ impl Typesetter {
         Ok(part)
     }
 
-    fn dashes(&mut self, p: &Part, size: f32, scale: u8, look: &Look) -> Option<(IDWriteTextLayout, Box<[(f32, f32)]>)> {
+    fn dashes(&mut self, p: &Part, size: f32, scale: u8, look: &Look) -> Option<Dashes> {
         let mut out = Vec::new();
         let (mut at, mut y, mut k) = (0u32, 0.0, 0usize);
         let lh = self.snap(size * look.line);
@@ -459,7 +462,6 @@ impl Typesetter {
         Some((self.dash.as_ref()?.1.clone(), out.into()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn script(&self, d: &Doc, look: &Look, s: &Span, a: u32, z: u32, fs: f32, l: &IDWriteTextLayout, r: DWRITE_TEXT_RANGE) -> Result<()> {
         unsafe {
             let t = self.dw.CreateTextLayout(d.slice(a, z), &self.format, 400.0, 1e4)?;
@@ -640,7 +642,6 @@ impl Typesetter {
     /// A very long paragraph as a stack of shorter layouts, so that only the visible ones
     /// have to be drawn. Each is cut at the start of its last line, which the next one
     /// lays out again in full, so the result is identical to a single layout.
-    #[allow(clippy::too_many_arguments)]
     fn long(&mut self, d: &Doc, look: &Look, i: usize, x: f32, w: f32, indent: f32, pic: &dyn Fn(u32) -> (f32, f32)) -> Result<(Vec<Part>, Vec<f32>)> {
         let b = d.blocks[i];
         let mut parts = Vec::with_capacity(((b.end - b.start) / CHUNK) as usize + 1);

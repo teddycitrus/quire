@@ -36,7 +36,10 @@ struct Job {
     lang: String,
 }
 
+/// Epoch, sequence number and the audio.
 type Made = (u64, u64, Result<Clip, String>);
+/// ElevenLabs voices as (id, name).
+type Voices = Result<Vec<(String, String)>, String>;
 
 struct Piece {
     seq: u64,
@@ -59,6 +62,8 @@ pub struct Speech {
     cache: PathBuf,
     wake: Arc<dyn Fn() + Send + Sync>,
     pub error: Option<String>,
+    /// For tests: no sound, no network, and hands off the password store.
+    pub sandbox: bool,
     player: Option<Player>,
     jobs: Option<Sender<Job>>,
     tx: Sender<Made>,
@@ -67,6 +72,8 @@ pub struct Speech {
     /// The worker skips jobs from older epochs without making audio.
     live: Arc<AtomicU64>,
     seq: u64,
+    /// Pieces queued since reading started.
+    made: usize,
     pieces: VecDeque<Piece>,
     cur: Option<u64>,
     at: f32,
@@ -83,7 +90,7 @@ pub struct Speech {
     windows_rx: Option<Receiver<Vec<windows::Info>>>,
     pub has_key: bool,
     pub eleven: Vec<(String, String)>,
-    eleven_rx: Option<Receiver<Result<Vec<(String, String)>, String>>>,
+    eleven_rx: Option<Receiver<Voices>>,
 }
 
 fn work(rx: Receiver<Job>, tx: Sender<Made>, live: Arc<AtomicU64>, cache: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -166,6 +173,7 @@ impl Speech {
             cache,
             wake,
             error: None,
+            sandbox: false,
             player: None,
             jobs: None,
             tx,
@@ -173,6 +181,7 @@ impl Speech {
             epoch: 0,
             live: Arc::default(),
             seq: 0,
+            made: 0,
             pieces: VecDeque::new(),
             cur: None,
             at: 0.0,
@@ -207,13 +216,17 @@ impl Speech {
     pub fn waiting(&self) -> bool {
         self.on && !self.paused && self.cur.is_none()
     }
+    /// The voice being heard, if any.
+    pub fn voice(&self) -> Option<&Voice> {
+        self.on.then_some(&self.voice)
+    }
     pub fn voice_name(&self) -> &str {
         &self.voice.name
     }
 
     /// Load the lists the voice panel shows. Cheap to call every frame.
     pub fn open_panel(&mut self) {
-        if self.windows.is_empty() && self.windows_rx.is_none() {
+        if self.windows.is_empty() && self.windows_rx.is_none() && !self.sandbox {
             self.has_key = eleven::key().is_some();
             let (tx, rx) = channel();
             self.windows_rx = Some(rx);
@@ -245,9 +258,25 @@ impl Speech {
         self.eleven_rx.is_some()
     }
 
+    /// Store a new ElevenLabs key.
+    pub fn set_key(&mut self, k: &str) -> bool {
+        let ok = self.sandbox || eleven::set_key(k);
+        if ok && !self.sandbox {
+            self.load_eleven();
+        }
+        ok
+    }
+
+    pub fn forget_key(&mut self) {
+        if !self.sandbox {
+            eleven::forget_key();
+            self.load_eleven();
+        }
+    }
+
     pub fn install(&mut self) {
         let t = self.install.clone();
-        if t.running.swap(true, Ordering::Relaxed) {
+        if self.sandbox || t.running.swap(true, Ordering::Relaxed) {
             return;
         }
         t.cancel.store(false, Ordering::Relaxed);
@@ -316,6 +345,7 @@ impl Speech {
         self.epoch += 1;
         self.live.store(self.epoch, Ordering::Relaxed);
         self.pieces.clear();
+        self.made = 0;
         self.cur = None;
         self.shown = None;
         self.at = 0.0;
@@ -327,12 +357,12 @@ impl Speech {
     }
 
     pub fn start(&mut self, pos: u32, s: &Settings) {
-        let Some(d) = self.doc.clone() else { return };
+        let Some(d) = self.doc.clone().filter(|_| !self.sandbox) else { return };
         self.reset();
         self.voice = self.choose(s);
         self.model = eleven::model(&s.eleven_model).id.into();
         self.sample = false;
-        let Some(u) = split::next(&d, pos) else {
+        let Some(u) = split::first(&d, pos) else {
             self.error = Some("There is no text to read from here on.".into());
             self.on = false;
             return;
@@ -344,6 +374,9 @@ impl Speech {
 
     /// Let the reader hear a voice.
     pub fn preview(&mut self, v: Voice, s: &Settings) {
+        if self.sandbox {
+            return;
+        }
         self.reset();
         self.voice = v;
         self.model = eleven::model(&s.eleven_model).id.into();
@@ -354,6 +387,7 @@ impl Speech {
 
     fn queue(&mut self, u: Utter) {
         self.seq += 1;
+        self.made += 1;
         let before = self.pieces.back().map_or(String::new(), |p| p.u.text.clone());
         let mut j = Job {
             epoch: self.epoch,
@@ -396,7 +430,7 @@ impl Speech {
             if ahead.len() >= most || secs > AHEAD_SECS * self.rate {
                 return;
             }
-            let Some(u) = self.pieces.back().and_then(|p| split::next(&d, p.u.end)) else { return };
+            let Some(u) = self.pieces.back().and_then(|p| split::next(&d, p.u.end, self.made)) else { return };
             self.queue(u);
         }
     }
@@ -443,7 +477,7 @@ impl Speech {
             let (voice, model) = (self.voice.clone(), self.model.clone());
             self.reset();
             (self.voice, self.model) = (voice, model);
-            if let Some(u) = split::next(&d, p) {
+            if let Some(u) = split::first(&d, p) {
                 self.queue(u);
                 self.fill();
             }

@@ -155,7 +155,7 @@ pub fn load(p: Pdb) -> Result<Doc> {
     let mut names: Vec<(String, usize)> = Vec::new();
     for i in end..p.len() {
         if let Some(r) = p.rec(i).filter(|r| r.starts_with(b"PNG ")) {
-            names.push((r[4..36].iter().take_while(|c| **c != 0).map(|c| *c as char).collect(), i));
+            names.push((r[4..r.len().min(36)].iter().take_while(|c| **c != 0).map(|c| *c as char).collect(), i));
         }
     }
     let recs = a.image_keys.iter().map(|k| names.iter().find(|n| n.0 == *k).map_or(usize::MAX - 1, |n| n.1)).collect();

@@ -15,6 +15,8 @@ pub struct Utter {
 
 const SHORT: u32 = 24;
 const LONG: u32 = 280;
+/// The first pieces are shorter, so that something can be heard sooner.
+const QUICK: [u32; 2] = [90, 170];
 
 fn closes(c: u16) -> bool {
     matches!(c, 0x22 | 0x27 | 0x29 | 0x5D | 0x2019 | 0x201D | 0xBB | 0x300D | 0x300F | 0xFF09)
@@ -36,12 +38,35 @@ fn abbreviation(t: &[u16], dot: usize) -> bool {
     }
     matches!(
         w.as_str(),
-        "Mr" | "Mrs" | "Ms" | "Dr" | "St" | "Prof" | "Rev" | "Gen" | "Col" | "Capt" | "Lt" | "Sgt" | "Sr" | "Jr" | "Messrs" | "Mme" | "Mlle" | "Hon" | "vs" | "No" | "Vol" | "Fig" | "pp" | "cf" | "viz"
+        "Mr" | "Mrs"
+            | "Ms"
+            | "Dr"
+            | "St"
+            | "Prof"
+            | "Rev"
+            | "Gen"
+            | "Col"
+            | "Capt"
+            | "Lt"
+            | "Sgt"
+            | "Sr"
+            | "Jr"
+            | "Messrs"
+            | "Mme"
+            | "Mlle"
+            | "Hon"
+            | "vs"
+            | "No"
+            | "Vol"
+            | "Fig"
+            | "pp"
+            | "cf"
+            | "viz"
     )
 }
 
-/// Sentence ranges inside a block.
-fn sentences(d: &Doc, b: &Block) -> Vec<(u32, u32)> {
+/// Sentence ranges inside a block, none much longer than `long`.
+fn sentences(d: &Doc, b: &Block, long: u32) -> Vec<(u32, u32)> {
     let t = &d.text[b.start as usize..b.end as usize];
     let space = |c: u16| matches!(c, 32 | 10 | 9 | 0xA0 | 0x3000);
     let mut cuts = Vec::new();
@@ -85,7 +110,7 @@ fn sentences(d: &Doc, b: &Block) -> Vec<(u32, u32)> {
         // Very short pieces sound clipped on their own.
         if let Some(l) = out.last_mut()
             && (l.1 - l.0 < SHORT || (z - a) as u32 <= SHORT / 2)
-            && z as u32 - l.0 < LONG
+            && z as u32 - l.0 < long
         {
             l.1 = z as u32;
         } else {
@@ -95,11 +120,13 @@ fn sentences(d: &Doc, b: &Block) -> Vec<(u32, u32)> {
     // Very long ones delay the first sound, so break them at a clause.
     let mut fine = Vec::with_capacity(out.len());
     for (mut a, z) in out {
-        while z - a > LONG {
-            let win = &t[a as usize + 80..(a + LONG) as usize];
+        // A little over is better than a tiny leftover.
+        while z - a > long + long / 4 {
+            let least = long / 3;
+            let win = &t[(a + least) as usize..(a + long) as usize];
             let at = |set: &[u16]| win.windows(2).rposition(|w| set.contains(&w[0]) && (space(w[1]) || w[0] > 0x3000));
             let Some(k) = at(&[0x3B, 0x3A, 0x2014]).or_else(|| at(&[0x2C, 0xFF0C, 0x3001])).or_else(|| win.iter().rposition(|c| space(*c))) else { break };
-            let cut = a + 80 + k as u32 + 1;
+            let cut = a + least + k as u32 + 1;
             fine.push((a, cut));
             a = cut;
             while a < z && space(t[a as usize]) {
@@ -146,16 +173,42 @@ fn build(d: &Doc, i: usize, a: u32, z: u32, last: bool) -> Option<Utter> {
         return None;
     }
     let head = matches!(d.blocks[i].kind, Kind::Heading(_));
-    Some(Utter { start: a, end: z, text, map, pause: if head { 0.7 } else if last { 0.45 } else { 0.18 } })
+    Some(Utter {
+        start: a,
+        end: z,
+        text,
+        map,
+        pause: if head {
+            0.7
+        } else if last {
+            0.45
+        } else {
+            0.18
+        },
+    })
 }
 
-/// The first piece that ends after `from`.
-pub fn next(d: &Doc, from: u32) -> Option<Utter> {
+/// The piece to start with: the one that contains `from`.
+pub fn first(d: &Doc, from: u32) -> Option<Utter> {
+    find(d, from, QUICK[0], false)
+}
+
+/// The piece that follows one ending at `from`. `n` counts pieces since the start.
+pub fn next(d: &Doc, from: u32, n: usize) -> Option<Utter> {
+    find(d, from, QUICK.get(n).copied().unwrap_or(LONG), true)
+}
+
+fn find(d: &Doc, from: u32, long: u32, follow: bool) -> Option<Utter> {
     let mut i = d.block_at(from);
     while i < d.blocks.len() {
         let b = &d.blocks[i];
         if readable(b) && b.end > from {
-            let v = sentences(d, b);
+            // Continue in the middle of a sentence that was cut to a different length.
+            let mut rest = *b;
+            if follow {
+                rest.start = rest.start.max(from);
+            }
+            let v = sentences(d, &rest, long);
             for (k, (a, z)) in v.iter().enumerate() {
                 if *z > from
                     && let Some(u) = build(d, i, *a, *z, k + 1 == v.len())
@@ -175,7 +228,7 @@ pub fn before(d: &Doc, at: u32) -> Option<u32> {
     loop {
         let b = &d.blocks[i];
         if readable(b)
-            && let Some(s) = sentences(d, b).iter().rev().find(|s| s.0 < at && build(d, i, s.0, s.1, false).is_some())
+            && let Some(s) = sentences(d, b, LONG).iter().rev().find(|s| s.0 < at && build(d, i, s.0, s.1, false).is_some())
         {
             return Some(s.0);
         }
@@ -191,11 +244,11 @@ mod tests {
     fn all(s: &str) -> Vec<String> {
         let d = html(s, "x");
         let mut v = Vec::new();
-        let mut at = 0;
-        while let Some(u) = next(&d, at) {
-            assert_eq!(u.map.len(), u.text.encode_utf16().count());
-            at = u.end;
-            v.push(u.text);
+        let mut u = find(&d, 0, LONG, false);
+        while let Some(x) = u {
+            assert_eq!(x.map.len(), x.text.encode_utf16().count());
+            u = next(&d, x.end, 9);
+            v.push(x.text);
         }
         v
     }
@@ -204,27 +257,42 @@ mod tests {
     fn splitting() {
         assert_eq!(
             all("<p>Mr. Darcy walked off to the garden. Did she follow him there? \u{201C}Never in my life!\u{201D} she cried out loud. J. R. Smith was pleased with 3.5 points.</p><p>Next one.</p>"),
-            [
-                "Mr. Darcy walked off to the garden.",
-                "Did she follow him there?",
-                "\u{201C}Never in my life!\u{201D} she cried out loud.",
-                "J. R. Smith was pleased with 3.5 points.",
-                "Next one."
-            ]
+            ["Mr. Darcy walked off to the garden.", "Did she follow him there?", "\u{201C}Never in my life!\u{201D} she cried out loud.", "J. R. Smith was pleased with 3.5 points.", "Next one."]
         );
     }
 
     #[test]
     fn notes_rules_and_pictures_are_skipped() {
-        assert_eq!(all("<p>A fact of some interest<sup><a href='#n'>12</a></sup> and more of it.</p><hr/><p>* * *</p><p><img src='x'/></p><p id='n'>End of the text.</p>"), ["A fact of some interest and more of it.", "End of the text."]);
+        assert_eq!(
+            all("<p>A fact of some interest<sup><a href='#n'>12</a></sup> and more of it.</p><hr/><p>* * *</p><p><img src='x'/></p><p id='n'>End of the text.</p>"),
+            ["A fact of some interest and more of it.", "End of the text."]
+        );
     }
 
     #[test]
     fn long_sentences_break_at_clauses() {
         let s = format!("<p>{}the end.</p>", "and so it went on for a good while, ".repeat(20));
         let v = all(&s);
-        assert!(v.len() > 2 && v.iter().all(|u| u.len() <= 290), "{v:?}");
+        assert!(v.len() > 2 && v.iter().all(|u| u.len() <= 355), "{v:?}");
         assert!(v[0].ends_with(','));
+    }
+
+    #[test]
+    fn starting_is_quick_and_nothing_is_repeated_or_lost() {
+        let s = "It was a long opening sentence, the kind that winds along the shore, past the boats, past the nets drying in the sun, and up the hill to the light. Then a second one that is also fairly long, with a comma, and another, and a few more words to make it longer than most. ".repeat(4);
+        let d = html(&format!("<p>{s}</p>"), "x");
+        // Starting in the middle of a sentence backs up to its beginning.
+        let mut u = first(&d, 20).unwrap();
+        assert_eq!(u.start, 0);
+        assert!(u.text.len() < 120, "{}", u.text.len());
+        let mut all = u.text.clone();
+        for n in 1..100 {
+            let Some(v) = next(&d, u.end, n) else { break };
+            assert!(v.start >= u.end);
+            all = all + " " + &v.text;
+            u = v;
+        }
+        assert_eq!(all, s.trim());
     }
 
     #[test]
@@ -232,7 +300,7 @@ mod tests {
         let d = html("<p>One sentence that is long enough. Two sentence that is long enough.</p><p>Three.</p>", "x");
         let three = d.blocks[1].start;
         let two = before(&d, three).unwrap();
-        assert!(next(&d, two).unwrap().text.starts_with("Two"));
+        assert!(first(&d, two).unwrap().text.starts_with("Two"));
         assert_eq!(before(&d, two), Some(0));
         assert_eq!(before(&d, 0), None);
     }

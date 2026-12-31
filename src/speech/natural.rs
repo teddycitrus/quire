@@ -32,22 +32,10 @@ const MODEL: Asset = Asset {
 pub const DOWNLOAD_MB: u32 = 130;
 
 /// Speaker number and what to call it.
-pub const VOICES: [(u32, &str); 10] = [
-    (0, "Female 1"),
-    (1, "Female 2"),
-    (2, "Female 3"),
-    (3, "Female 4"),
-    (4, "Female 5"),
-    (5, "Male 1"),
-    (6, "Male 2"),
-    (7, "Male 3"),
-    (8, "Male 4"),
-    (9, "Male 5"),
-];
+pub const VOICES: [(u32, &str); 10] = [(0, "Female 1"), (1, "Female 2"), (2, "Female 3"), (3, "Female 4"), (4, "Female 5"), (5, "Male 1"), (6, "Male 2"), (7, "Male 3"), (8, "Male 4"), (9, "Male 5")];
 
-const LANGS: [&str; 31] = [
-    "en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
-];
+const LANGS: [&str; 31] =
+    ["en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi"];
 
 pub fn dir(cache: &Path) -> PathBuf {
     cache.join("voices")

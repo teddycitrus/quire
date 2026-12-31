@@ -6,11 +6,11 @@
 use crate::doc::*;
 use crate::geom::*;
 use crate::gfx::{self, Gfx};
+use crate::hash::Map;
 use crate::look::{Look, Palette};
 use crate::pics::Pics;
 use crate::text::{Body, Laid, Typesetter};
 use std::cell::RefCell;
-use crate::hash::Map;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -81,6 +81,8 @@ pub struct View {
     page: At,
     next: At,
     back: Vec<At>,
+    /// Where each column has to end, when the page was built backwards from the next one.
+    stops: Vec<At>,
     /// Where the reader is. Survives layout changes.
     pub anchor: u32,
     pub frags: Vec<Frag>,
@@ -113,6 +115,7 @@ impl View {
             page: At::default(),
             next: At::default(),
             back: Vec::new(),
+            stops: Vec::new(),
             anchor: 0,
             frags: Vec::new(),
             dirty: true,
@@ -255,6 +258,7 @@ impl View {
         let pos = pos.min(self.doc.len().saturating_sub(1));
         self.anchor = pos;
         self.back.clear();
+        self.stops.clear();
         if self.n() == 0 {
             return;
         }
@@ -279,12 +283,7 @@ impl View {
         if self.look.paged && self.n() > 0 {
             let mut p = At { block: self.n() - 1, line: 0 };
             p.line = self.laid(p.block).line_count() as u32;
-            for _ in 0..self.cols {
-                if p == At::default() {
-                    break;
-                }
-                p = self.column_before(p);
-            }
+            p = self.page_before(p);
             if self.fixed() && self.cols == 2 {
                 p.block &= !1;
             }
@@ -322,25 +321,35 @@ impl View {
             }
             self.back.push(self.page);
             self.page = self.next;
+            self.stops.clear();
         } else {
             if self.page == At::default() {
                 return false;
             }
+            self.stops.clear();
             self.page = match self.back.pop() {
                 Some(p) => p,
-                None => {
-                    let mut p = self.page;
-                    for _ in 0..self.cols {
-                        p = self.column_before(p);
-                    }
-                    p
-                }
+                None => self.page_before(self.page),
             };
         }
         self.dirty = true;
         self.compose();
         self.anchor = self.first_visible();
         self.page != from
+    }
+
+    /// The page that leads up to `end`.
+    fn page_before(&mut self, end: At) -> At {
+        let mut p = end;
+        self.stops.clear();
+        for _ in 0..self.cols {
+            if p == At::default() {
+                break;
+            }
+            self.stops.insert(0, p);
+            p = self.column_before(p);
+        }
+        p
     }
 
     /// First line of the column that ends right before `end`.
@@ -370,33 +379,28 @@ impl View {
             l -= 1;
             start = At { block: b, line: l };
         }
-        if start == end {
-            // A single line taller than the page.
-            return At { block: b, line: l - 1 };
-        }
-        // Filling forward may stop early to keep headings with their text. Never let
-        // that skip a line between the two pages.
-        for _ in 0..12 {
-            let (_, next) = self.fill(start, h);
-            if next >= end {
-                break;
-            }
-            start.line += 1;
-            if start.line as usize >= self.laid(start.block).line_count() {
-                start = At { block: start.block + 1, line: 0 };
-            }
-        }
-        start
+        // A single line taller than the page still has to be shown.
+        if start == end { At { block: b, line: l - 1 } } else { start }
     }
 
     /// Fill one column. Returns (block, y, first line, last line) runs and what follows.
-    fn fill(&mut self, from: At, h: f32) -> (Vec<(u32, f32, usize, usize)>, At) {
+    /// With `stop`, no line before it may be left out: if the rules for tidy page ends
+    /// would do that, the column is filled again without them.
+    fn fill(&mut self, from: At, h: f32, stop: Option<At>) -> (Vec<(u32, f32, usize, usize)>, At) {
+        let tidy = self.fill_with(from, h, None);
+        match stop {
+            Some(s) if tidy.1 < s && from < s => self.fill_with(from, h, stop),
+            _ => tidy,
+        }
+    }
+
+    fn fill_with(&mut self, from: At, h: f32, stop: Option<At>) -> (Vec<(u32, f32, usize, usize)>, At) {
         let em = self.look.size;
         let mut out: Vec<(u32, f32, usize, usize)> = Vec::new();
         let (mut b, mut l) = (from.block, from.line as usize);
         let mut y = 0.0;
         while b < self.n() {
-            if !out.is_empty() && l == 0 && self.breaks(b) {
+            if !out.is_empty() && l == 0 && self.breaks(b) || stop.is_some_and(|s| At { block: b, line: l as u32 } >= s) {
                 break;
             }
             let laid = self.laid(b);
@@ -405,17 +409,25 @@ impl View {
             let gap = if l > 0 {
                 0.0
             } else if out.is_empty() {
-                if self.breaks(b) && matches!(self.doc.blocks[b as usize].kind, Kind::Heading(_)) { em * 2.0 } else { 0.0 }
+                if stop.is_none() && self.breaks(b) && matches!(self.doc.blocks[b as usize].kind, Kind::Heading(_)) { em * 2.0 } else { 0.0 }
             } else {
                 laid.gap
             };
             let base = laid.lines[l];
             let room = h - y - gap + 0.5;
             let mut e = l;
-            while e < lines && laid.lines[e + 1] - base <= room {
+            let most = stop.filter(|s| s.block == b).map_or(lines, |s| (s.line as usize).min(lines));
+            while e < most && laid.lines[e + 1] - base <= room {
                 e += 1;
             }
-            if e < lines {
+            if e < lines && stop.is_some() {
+                if e == l {
+                    if !out.is_empty() {
+                        break;
+                    }
+                    e = l + 1;
+                }
+            } else if e < lines {
                 // No single line of a paragraph alone at the foot or head of a page.
                 if e - l == 1 && l == 0 && lines > 2 && !out.is_empty() {
                     e = l;
@@ -439,7 +451,7 @@ impl View {
             l = 0;
         }
         // A heading must not be separated from what it introduces.
-        while out.len() > 1 && l == 0 && b < self.n() && !self.breaks(b) {
+        while stop.is_none() && out.len() > 1 && l == 0 && b < self.n() && !self.breaks(b) {
             let last = out[out.len() - 1];
             if !matches!(self.doc.blocks[last.0 as usize].kind, Kind::Heading(_)) || last.2 != 0 {
                 break;
@@ -481,7 +493,7 @@ impl View {
             if at.block >= self.n() {
                 break;
             }
-            let (runs, next) = self.fill(at, self.col_h);
+            let (runs, next) = self.fill(at, self.col_h, self.stops.get(c).copied());
             for (b, y, l0, l1) in runs {
                 let laid = self.laid(b);
                 let (mut fx, mut fy) = (x, y0 + y);
@@ -541,7 +553,7 @@ impl View {
                 b += 1;
             }
             // Do not scroll past the end.
-            let short = a.bottom() - end_room - y;
+            let short = a.bottom() - end_room - (y + shown - off);
             if b >= self.n() && short > 0.5 && pass < 2 && self.top != (0, 0.0) {
                 self.top.1 -= short;
                 continue;
@@ -588,6 +600,12 @@ impl View {
     pub fn at_end(&mut self) -> bool {
         self.compose();
         if self.look.paged { self.next.block >= self.n() } else { self.last_visible() + 1 >= self.doc.blocks.last().map_or(0, |b| b.end) }
+    }
+
+    /// First line on the page and first line after it. Only meaningful for pages.
+    pub fn page_range(&mut self) -> (At, At) {
+        self.compose();
+        (self.page, self.next)
     }
 
     pub fn at_start(&self) -> bool {
@@ -785,16 +803,16 @@ impl View {
                             g.clip(rect(self.area.x, y, self.area.w, p.h));
                         }
                         if smooth {
-                            g.text_smooth(&p.layout, x, y, pal.ink);
+                            g.text_smooth(&p.layout, x, y, pal.text);
                         } else {
-                            g.text(&p.layout, x, y, pal.ink);
+                            g.text(&p.layout, x, y, pal.text);
                         }
                         if let Some((dash, at)) = &p.dashes {
                             for (dx, dy) in at.iter() {
                                 if smooth {
-                                    g.text_smooth(dash, x + dx, y + dy, pal.ink);
+                                    g.text_smooth(dash, x + dx, y + dy, pal.text);
                                 } else {
-                                    g.text(dash, x + dx, y + dy, pal.ink);
+                                    g.text(dash, x + dx, y + dy, pal.text);
                                 }
                             }
                         }

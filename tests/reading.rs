@@ -1,0 +1,366 @@
+//! Drives the page view and the whole app the way a reader would.
+
+use quire::app::*;
+use quire::geom::rect;
+use quire::gfx::*;
+use quire::keys::*;
+use quire::look::*;
+use quire::store::*;
+use quire::view::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn sample(n: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples").join(n)
+}
+
+fn gfx() -> Gfx {
+    Gfx::new(None, dwrite().unwrap(), (1500, 1100), 1.25).unwrap()
+}
+
+fn view(g: &Gfx, n: &str, look: Look, w: f32, h: f32) -> View {
+    let d = Arc::new(quire::formats::open(&sample(n), false).unwrap());
+    let mut v = View::new(d, look.clone(), g, &look.palette()).unwrap();
+    v.set_area(rect(0.0, 0.0, w, h));
+    v
+}
+
+fn looks() -> Vec<Look> {
+    let base = Look { paged: true, ..Look::default() };
+    vec![
+        base.clone(),
+        Look { size: 34.0, justify: true, ..base.clone() },
+        Look { size: 12.0, line: 1.1, para: Some(1.5), spread: false, ..base.clone() },
+        Look { font: "Verdana".into(), size: 27.0, letter: 0.1, hyphenate: false, indent: Some(3.0), width: 20.0, ..base },
+    ]
+}
+
+#[test]
+fn pages_follow_each_other_without_gaps() {
+    let g = gfx();
+    for n in ["sample.epub", "sample.docx", "sample.md", "sample.cbz"] {
+        for (k, look) in looks().into_iter().enumerate() {
+            for (w, h) in [(1200.0, 880.0), (520.0, 400.0)] {
+                let what = format!("{n}, look {k}, {w}x{h}");
+                let mut v = view(&g, n, look.clone(), w, h);
+                let end = At { block: v.doc.blocks.len() as u32, line: 0 };
+                // Forward: every page starts exactly where the last one stopped.
+                v.goto(0);
+                let mut starts = vec![];
+                loop {
+                    let (a, b) = v.page_range();
+                    assert!(b > a, "{what}: empty page at {a:?}");
+                    let mut at = a;
+                    for f in &v.frags {
+                        assert_eq!((f.block, f.l0 as u32), (at.block, at.line), "{what}: lines missing on the page at {a:?}");
+                        at = if f.l1 == f.laid.line_count() { At { block: f.block + 1, line: 0 } } else { At { block: f.block, line: f.l1 as u32 } };
+                        assert!(f.bottom() <= h + 1.0 || v.frags.len() == 1 || f.l1 - f.l0 == 1, "{what}: text runs off the page at {a:?}");
+                    }
+                    assert_eq!(at, b, "{what}");
+                    starts.push(a);
+                    if !v.turn(1) {
+                        assert_eq!(b, end, "{what}: stopped early");
+                        break;
+                    }
+                    assert_eq!(v.page_range().0, b, "{what}: skipped after {a:?}");
+                    assert!(starts.len() < 2000);
+                }
+                // Back through the remembered pages gives the same pages.
+                while v.turn(-1) {
+                    starts.pop();
+                    assert_eq!(Some(&v.page_range().0), starts.last(), "{what}");
+                }
+                assert_eq!(starts.len(), 1, "{what}");
+                // Backward from a jump, without any history: no line may be lost either.
+                v.goto_end();
+                let mut first = v.page_range().0;
+                for _ in 0..3000 {
+                    if !v.turn(-1) {
+                        break;
+                    }
+                    let (a, b) = v.page_range();
+                    assert!(b >= first, "{what}: going back from {first:?} to {a:?} loses lines, page ends at {b:?}");
+                    assert!(a < first, "{what}: stuck at {a:?}");
+                    first = a;
+                }
+                assert_eq!(first, At::default(), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_the_text_keeps_the_place() {
+    let g = gfx();
+    for paged in [false, true] {
+        let mut v = view(&g, "sample.epub", Look { paged, ..Look::default() }, 900.0, 700.0);
+        let p = v.doc.len() * 2 / 3;
+        v.goto(p);
+        v.compose();
+        let anchor = v.anchor;
+        for size in [12.0, 40.0, 17.0, 60.0, 20.0] {
+            for font in ["Georgia", "Verdana", "No such font"] {
+                let l = Look { size, font: font.into(), paged, justify: size > 30.0, ..Look::default() };
+                v.set_look(&l, &l.palette());
+                v.compose();
+                assert_eq!(v.anchor, anchor, "the place drifts");
+                assert!(v.first_visible() <= anchor && v.last_visible() >= anchor, "{size} {font}: {anchor} is not on screen ({}..{})", v.first_visible(), v.last_visible());
+            }
+        }
+        // So does resizing the window.
+        for (w, h) in [(400.0, 300.0), (1800.0, 1200.0), (900.0, 700.0)] {
+            v.set_area(rect(0.0, 0.0, w, h));
+            v.compose();
+            assert!(v.first_visible() <= anchor && v.last_visible() >= anchor);
+        }
+    }
+}
+
+#[test]
+fn scrolling_reaches_both_ends_smoothly() {
+    let g = gfx();
+    for n in ["sample.epub", "sample.cbz", "sample.pdf"] {
+        let mut v = view(&g, n, Look::default(), 800.0, 600.0);
+        v.goto(0);
+        let mut last = 0;
+        let mut steps = 0;
+        while v.scroll(97.0) {
+            assert!(v.anchor >= last, "{n}: scrolling down moved back from {last} to {}", v.anchor);
+            last = v.anchor;
+            steps += 1;
+            assert!(steps < 5000, "{n} never ends");
+        }
+        assert!(v.at_end(), "{n}");
+        assert_eq!(v.progress(), 1.0);
+        for _ in 0..steps + 20 {
+            v.scroll(-97.0);
+        }
+        assert!(v.at_start(), "{n} did not return to the start");
+        // Many tiny steps add up to one big one.
+        v.scroll(300.0);
+        let y = v.frags[0].y;
+        (0..1000).for_each(|_| _ = v.scroll(0.1));
+        assert!((v.frags.iter().find(|f| f.block == 0).map_or(y - 100.0, |f| f.y) - (y - 100.0)).abs() < 1.5, "{n}: slow scrolling drifts");
+    }
+}
+
+#[test]
+fn pointing_at_text_finds_it() {
+    let g = gfx();
+    for look in [Look::default(), Look { hyphenate: true, justify: true, width: 20.0, ..Look::default() }] {
+        let mut v = view(&g, "sample.epub", look, 900.0, 700.0);
+        let long: Vec<u16> = "grey cat followed him from the first lamp".encode_utf16().collect();
+        let p = v.doc.text.windows(long.len()).position(|w| w == long).unwrap() as u32;
+        v.goto(p);
+        let (top, bottom) = v.line_y(p).unwrap();
+        // Sweep the line: every hit must select the word it points at.
+        let mut seen = String::new();
+        for x in 0..450 {
+            let h = v.hit((x as f32 * 2.0, (top + bottom) / 2.0));
+            if h.on_text {
+                let (a, z) = v.word_at(h.pos);
+                let w = v.doc.string(a, z);
+                if !seen.ends_with(&w) {
+                    seen += " ";
+                    seen += &w;
+                }
+            }
+        }
+        assert!(seen.contains("cat"), "{seen}");
+        // Hyphens are drawn, never part of the text.
+        assert!(!seen.contains('\u{AD}'));
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+}
+
+#[test]
+fn random_input_never_breaks_the_app() {
+    let root = std::env::temp_dir().join(format!("quire-monkey-{}", std::process::id()));
+    let rounds: usize = std::env::var("QUIRE_MONKEY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+    let seed: u64 = std::env::var("QUIRE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut r = Rng(0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9));
+    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    let books = ["sample.epub", "sample.cbz", "sample.pdf", "sample.azw3", "sample.md", "sample.docx"];
+    let keys = [0x25u16, 0x26, 0x27, 0x28, 0x21, 0x22, 0x20, 0x24, 0x23, 0x09, 0x0D, 0x1B, 0x08, 0x72, 0x7A, 0xBB, 0xBD, 0xDB, 0xDD, 0x2E, 0xBC, 0xBE];
+    let mut log: Vec<String> = Vec::new();
+    for i in 0..rounds {
+        if a.book.is_none() && a.loading.is_none() && r.next(3) == 0 {
+            a.open(sample(books[r.next(books.len())]));
+        }
+        let (w, h) = a.g.size();
+        let at = (r.next(w as usize + 20) as f32 - 10.0, r.next(h as usize + 20) as f32 - 10.0);
+        let e = match r.next(12) {
+            0..=2 => Ev::Move(at.0, at.1),
+            3 | 4 => {
+                a.event(Ev::Move(at.0, at.1));
+                Ev::Down { clicks: 1 + r.next(3) as u32, shift: r.next(5) == 0 }
+            }
+            5 | 6 => Ev::Up,
+            7 => Ev::Wheel { dy: r.next(400) as f32 - 200.0, dx: 0.0, ctrl: r.next(6) == 0 },
+            8 | 9 => {
+                let vk = if r.next(2) == 0 { keys[r.next(keys.len())] } else { 0x41 + r.next(26) as u16 };
+                Ev::Key(Combo { vk, ctrl: r.next(4) == 0, shift: r.next(6) == 0, alt: r.next(12) == 0 })
+            }
+            10 => Ev::Char(['a', 'T', ' ', '1', '\u{e9}', '\u{1F600}', '\u{0643}'][r.next(7)]),
+            _ => Ev::Context,
+        };
+        log.push(format!("{i}: {e:?}"));
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            a.event(e);
+            if r.next(40) == 0 {
+                let s = [1.0, 1.25, 2.0][r.next(3)];
+                a.resized(((300.0 + r.next(1300) as f32 * s) as u32, (300.0 + r.next(900) as f32 * s) as u32), s);
+            }
+            for _ in 0..1 + r.next(3) {
+                a.tick(1.0 / 60.0);
+                a.frame(1.0 / 60.0);
+            }
+            assert!(!a.is_lost(), "drawing failed");
+            // Requests for the window are not carried out, except what tests can answer.
+            for l in std::mem::take(&mut a.later) {
+                match l {
+                    Later::Paste => a.paste("pasted \u{1F600} text\nwith lines".into()),
+                    Later::Menu(_) => a.menu(1 + r.next(4) as u32),
+                    _ => {}
+                }
+            }
+            if let Some(b) = &mut a.book {
+                b.view.compose();
+                assert!(!b.view.frags.is_empty(), "nothing on screen");
+                assert!(b.view.anchor <= b.view.doc.len());
+                if let Some((x, y)) = a.sel {
+                    assert!(x < y && y <= b.view.doc.len(), "selection {x}..{y}");
+                }
+            }
+        }));
+        if ok.is_err() {
+            panic!("seed {seed} broke after:\n{}", log[log.len().saturating_sub(12)..].join("\n"));
+        }
+    }
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn position_and_bookmarks_come_back() {
+    let root = std::env::temp_dir().join(format!("quire-return-{}", std::process::id()));
+    let dirs = || Dirs { data: root.join("d"), cache: root.join("c") };
+    let settle = |a: &mut App| {
+        for _ in 0..600 {
+            a.tick(1.0 / 60.0);
+            a.frame(1.0 / 60.0);
+            if a.loading.is_none() && !a.moving() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    };
+    let mut a = App::new(gfx(), Store::load(dirs()), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    a.open(sample("sample.epub"));
+    settle(&mut a);
+    a.chapter(1);
+    a.chapter(1);
+    settle(&mut a);
+    a.turn(1);
+    settle(&mut a);
+    a.bookmark();
+    let (at, done) = (a.book.as_ref().unwrap().view.anchor, a.book.as_mut().unwrap().view.progress());
+    assert!(at > 1000);
+    a.look(|l| l.theme = 5);
+    a.close_book();
+    assert!(a.store.cover_path(&a.store.books[0].id).exists());
+
+    // The same file under another name, in a new session.
+    let moved = root.join("moved book.epub");
+    std::fs::copy(sample("sample.epub"), &moved).unwrap();
+    let mut b = App::new(gfx(), Store::load(dirs()), Arc::new(|| {})).unwrap();
+    b.speech.sandbox = true;
+    assert_eq!(b.store.settings.look.theme, 5);
+    assert!((b.store.books[0].done - done).abs() < 0.01);
+    b.open(moved.clone());
+    settle(&mut b);
+    let s = b.book.as_ref().unwrap();
+    assert_eq!(s.view.anchor, at);
+    assert_eq!(s.rec.marks.len(), 1);
+    assert_eq!(s.rec.marks[0].pos, at);
+    assert_eq!(b.store.books.len(), 1, "a renamed book is still the same book");
+    drop(b);
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn wheel_and_keys_move_the_right_way() {
+    let root = std::env::temp_dir().join(format!("quire-wheel-{}", std::process::id()));
+    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    let run = |a: &mut App| {
+        for _ in 0..90 {
+            a.tick(1.0 / 60.0);
+            a.frame(1.0 / 60.0);
+        }
+    };
+    a.open(sample("sample.epub"));
+    while a.loading.is_some() {
+        run(&mut a);
+    }
+    let top = |a: &App| a.book.as_ref().unwrap().view.anchor;
+    let down = Ev::Wheel { dy: -120.0, dx: 0.0, ctrl: false };
+    let up = Ev::Wheel { dy: 120.0, dx: 0.0, ctrl: false };
+    a.event(Ev::Move(500.0, 400.0));
+    for _ in 0..12 {
+        a.event(down);
+    }
+    run(&mut a);
+    let p = top(&a);
+    assert!(p > 0, "wheel down moves forward");
+    for _ in 0..12 {
+        a.event(up);
+    }
+    run(&mut a);
+    assert_eq!(top(&a), 0, "wheel up moves back");
+    // Lists follow the same direction.
+    a.act(Action::Settings);
+    run(&mut a);
+    let list = quire::ui::id(("panel-body", "Settings"));
+    a.event(Ev::Move(1100.0, 500.0));
+    for _ in 0..3 {
+        a.event(down);
+    }
+    run(&mut a);
+    let s = a.ui.scrolls[&list];
+    assert!(s > 100.0, "the list moved to {s}");
+    a.event(up);
+    run(&mut a);
+    assert!(a.ui.scrolls[&list] < s);
+    assert_eq!(top(&a), 0, "the page stays put meanwhile");
+    // Keys.
+    a.escape();
+    let key = |vk| Ev::Key(Combo { vk, ctrl: false, shift: false, alt: false });
+    a.event(key(0x22));
+    run(&mut a);
+    assert!(top(&a) > 0);
+    a.event(key(0x24));
+    run(&mut a);
+    assert_eq!(top(&a), 0);
+    a.event(Ev::Key(Combo { vk: 0x27, ctrl: true, shift: false, alt: false }));
+    run(&mut a);
+    let two = a.book.as_ref().unwrap().view.doc.toc[1].pos;
+    assert_eq!(top(&a), two, "next chapter");
+    a.event(key(0x08));
+    run(&mut a);
+    assert_eq!(top(&a), 0, "back");
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}

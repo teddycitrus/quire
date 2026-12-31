@@ -3,8 +3,8 @@
 
 use crate::geom::*;
 use crate::gfx::Gfx;
-use crate::look::Palette;
 use crate::hash::{Fast, Map};
+use crate::look::Palette;
 use std::hash::{Hash, Hasher};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
@@ -545,7 +545,6 @@ impl Ui {
     }
 
     /// Slider with its name and value above the track. `step` also sets the arrow keys.
-    #[allow(clippy::too_many_arguments)]
     pub fn slider(&mut self, g: &Gfx, i: Id, r: Rect, name: &str, value: &str, v: f32, lo: f32, hi: f32, step: f32) -> Option<f32> {
         let p = self.p;
         let head = rect(r.x, r.y, r.w, 20.0);
@@ -554,7 +553,6 @@ impl Ui {
         self.track(g, i, rect(r.x, r.y + 22.0, r.w, 20.0), v, lo, hi, step)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn track(&mut self, g: &Gfx, i: Id, r: Rect, v: f32, lo: f32, hi: f32, step: f32) -> Option<f32> {
         let p = self.p;
         let (hot, _, _) = self.click(i, r);
@@ -583,7 +581,6 @@ impl Ui {
     }
 
     /// One-line text field. Returns true when the text changed.
-    #[allow(clippy::too_many_arguments)]
     pub fn field(&mut self, g: &Gfx, i: Id, r: Rect, s: &mut String, hint: &str, secret: bool) -> bool {
         self.order.push(i);
         let p = self.p;
@@ -700,7 +697,8 @@ impl Ui {
                 self.moving = true;
             } else {
                 let cx = x_of(self.field.caret);
-                self.field.scroll = self.field.scroll.clamp((cx - inner.w + 2.0).max(0.0), cx.max(0.0));
+                let hi = cx.max(0.0);
+                self.field.scroll = self.field.scroll.clamp((cx - inner.w + 2.0).clamp(0.0, hi), hi);
             }
         }
         g.clip(inner.inset(-2.0, 0.0));
@@ -727,7 +725,8 @@ impl Ui {
     /// Begin a vertically scrolling region. Returns the offset to subtract from content.
     pub fn scroll_begin(&mut self, g: &Gfx, i: Id, r: Rect) -> f32 {
         self.clip(g, r);
-        self.scrolls.get(&i).copied().unwrap_or(0.0).round()
+        let to = self.scrolls.get(&i).copied().unwrap_or(0.0);
+        g.snap(self.ease(i ^ 0x5CA1, to, 24.0))
     }
 
     pub fn scroll_end(&mut self, g: &Gfx, i: Id, r: Rect, content: f32) {
@@ -735,7 +734,7 @@ impl Ui {
         let max = (content - r.h).max(0.0);
         let mut s = self.scrolls.get(&i).copied().unwrap_or(0.0);
         if self.reachable(r) && self.input.wheel != 0.0 {
-            s -= self.input.wheel;
+            s += self.input.wheel;
             self.input.wheel = 0.0;
             self.moving = true;
         }

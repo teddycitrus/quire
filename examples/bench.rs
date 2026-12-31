@@ -13,7 +13,16 @@ fn main() {
     println!("{:<18} {:>8} {:>8} {:>8} {:>8} | scroll {:>6} {:>6} {:>6} | {:>6} {:>7} {:>7}", "ms", "parse", "open", "reflow", "jump", "median", "p99", "max", "idle", "search", "doc KB");
     for f in std::env::args().skip(1) {
         let name = std::path::Path::new(&f).file_name().unwrap().to_string_lossy().into_owned();
-        let parse = stats((0..7).map(|_| { let t = Instant::now(); std::hint::black_box(quire::formats::open(f.as_ref(), false).unwrap()); t.elapsed().as_secs_f64() * 1e3 }).collect()).0;
+        let parse = stats(
+            (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(quire::formats::open(f.as_ref(), false).unwrap());
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect(),
+        )
+        .0;
         let store = Store::load(Dirs { data: dir.join("d"), cache: dir.join("c") });
         let g = Gfx::new(None, dwrite().unwrap(), (2880, 1800), 2.0).unwrap();
         let mut a = App::new(g, store, Arc::new(|| {})).unwrap();
@@ -31,16 +40,38 @@ fn main() {
         a.loaded(Ok(l));
         frame(&mut a);
         let open = ms(t);
-        let jump = stats((1..20).map(|i| { a.jump(len / 20 * i); frame(&mut a) }).collect()).0;
+        let jump = stats(
+            (1..20)
+                .map(|i| {
+                    a.jump(len / 20 * i);
+                    frame(&mut a)
+                })
+                .collect(),
+        )
+        .0;
         a.jump(len / 2);
         frame(&mut a);
-        let reflow = stats((0..12).map(|i| { let t = Instant::now(); a.look(|l| l.size = 18.0 + (i % 4) as f32); frame(&mut a); ms(t) }).collect()).0;
-        for _ in 0..30 { frame(&mut a); }
+        let reflow = stats(
+            (0..12)
+                .map(|i| {
+                    let t = Instant::now();
+                    a.look(|l| l.size = 18.0 + (i % 4) as f32);
+                    frame(&mut a);
+                    ms(t)
+                })
+                .collect(),
+        )
+        .0;
+        for _ in 0..30 {
+            frame(&mut a);
+        }
         let idle = stats((0..50).map(|_| frame(&mut a)).collect()).0;
         let mut v = Vec::new();
         for _ in 0..12 {
             a.event(Ev::Wheel { dy: -600.0, dx: 0.0, ctrl: false });
-            for _ in 0..50 { v.push(frame(&mut a)); }
+            for _ in 0..50 {
+                v.push(frame(&mut a));
+            }
         }
         let (m, p, x) = stats(v);
         a.find.query = "the queen of".into();

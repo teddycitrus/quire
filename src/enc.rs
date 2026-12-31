@@ -46,10 +46,9 @@ fn label(l: &str) -> Option<u32> {
             let n = l.trim_start_matches(|c: char| !c.is_ascii_digit());
             if l.starts_with("windows-") || l.starts_with("cp") {
                 n.parse().ok()?
-            } else if l.starts_with("iso-8859-") {
-                28590 + l["iso-8859-".len()..].parse::<u32>().ok()?
             } else {
-                return None;
+                let n = l.strip_prefix("iso-8859-")?;
+                28590 + n.parse::<u32>().ok()?
             }
         }
     })

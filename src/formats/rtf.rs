@@ -244,7 +244,7 @@ impl Reader {
                 }
             }
             "outlinelevel" => {
-                let o = Some(v as u8).filter(|_| (0..9).contains(&v));
+                let o = (0..9).contains(&v).then_some(v as u8);
                 if self.s.dest == Dest::Styles { self.style_outline = o } else { self.s.outline = o }
             }
             _ if self.s.dest == Dest::Styles => {}

@@ -47,7 +47,7 @@ impl<'a> Lexer<'a> {
     /// the same name.
     pub fn skip_element(&mut self, name: &str) {
         let mut depth = 1;
-        while let Some(t) = self.next() {
+        for t in self.by_ref() {
             match t {
                 Tok::Open { name: n, empty: false, .. } if n.eq_ignore_ascii_case(name) => depth += 1,
                 Tok::Close(n) if n.eq_ignore_ascii_case(name) => {
@@ -65,7 +65,7 @@ impl<'a> Lexer<'a> {
     pub fn text_of(&mut self, name: &str) -> String {
         let mut out = String::new();
         let mut depth = 1;
-        while let Some(t) = self.next() {
+        for t in self.by_ref() {
             match t {
                 Tok::Open { name: n, empty: false, .. } if n.eq_ignore_ascii_case(name) => depth += 1,
                 Tok::Close(n) if n.eq_ignore_ascii_case(name) => {

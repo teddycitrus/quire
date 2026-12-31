@@ -302,7 +302,7 @@ fn index(p: &Pdb, at: usize) -> Option<(Vec<Entry>, Vec<Vec<u8>>)> {
     for k in 1..=n {
         let r = p.rec(at + k)?;
         let (idxt, count) = (u32be(&r, 20), u32be(&r, 24));
-        for e in 0..count {
+        for e in 0..count.min(r.len() / 2) {
             let a = u16be(&r, idxt + 4 + e * 2);
             let b = if e + 1 < count { u16be(&r, idxt + 6 + e * 2) } else { idxt };
             let Some(d) = r.get(a..b.min(r.len())) else { continue };
@@ -337,7 +337,11 @@ fn index(p: &Pdb, at: usize) -> Option<(Vec<Entry>, Vec<Vec<u8>>)> {
                         v.push(varint(d, &mut i));
                     }
                 } else {
-                    for _ in 0..n * per {
+                    // Counts come from the file, so stop where its data does.
+                    for _ in 0..n.saturating_mul(per) {
+                        if i >= d.len() {
+                            break;
+                        }
                         v.push(varint(d, &mut i));
                     }
                 }
@@ -346,7 +350,7 @@ fn index(p: &Pdb, at: usize) -> Option<(Vec<Entry>, Vec<Vec<u8>>)> {
             out.push(Entry { name, tags });
         }
     }
-    let strings = (0..labels).filter_map(|k| p.rec(at + n + 1 + k)).collect();
+    let strings = (0..labels.min(p.len())).filter_map(|k| p.rec(at + n + 1 + k)).collect();
     Some((out, strings))
 }
 
@@ -529,7 +533,7 @@ fn kf8(p: Pdb, h: Header, raw: Vec<u8>, start: usize) -> Result<Doc> {
     if h.fdst != NONE as usize
         && let Some(f) = p.rec(start + h.fdst).filter(|f| f.starts_with(b"FDST"))
     {
-        for i in 0..u32be(&f, 8) {
+        for i in 0..u32be(&f, 8).min(f.len() / 8) {
             let (a, b) = (u32be(&f, 12 + i * 8), u32be(&f, 16 + i * 8));
             flows.push((a.min(raw.len()), b.clamp(a.min(raw.len()), raw.len())));
         }
@@ -580,7 +584,7 @@ fn kf8(p: Pdb, h: Header, raw: Vec<u8>, start: usize) -> Result<Doc> {
         let mut at = 0;
         while let Some(n) = find.find(&pg[at..]) {
             at += n;
-            if let Some((t, o)) = pg.get(at..at + 34).and_then(|b| std::str::from_utf8(b).ok()).and_then(&parse) {
+            if let Some((t, o)) = pg.get(at..at + 34).and_then(|b| std::str::from_utf8(b).ok()).and_then(parse) {
                 offs[t].push(o);
             }
             at += 15;

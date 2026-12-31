@@ -105,3 +105,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
+
+[lints.clippy]
+# The target type is spelled out in the struct each looked-up function is stored in.
+missing_transmute_annotations = "allow"
+too_many_arguments = "allow"

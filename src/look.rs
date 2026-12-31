@@ -80,6 +80,10 @@ pub const CUSTOM: usize = THEMES.len();
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub page: Color,
+    /// Book text, exactly as chosen.
+    pub text: Color,
+    /// Everything around the page. Always legible, even when the reader picks a text
+    /// colour that is not, so the way back can be found.
     pub ink: Color,
     pub muted: Color,
     pub faint: Color,
@@ -109,20 +113,29 @@ impl Look {
     }
 
     pub fn palette(&self) -> Palette {
-        let (page, ink) = self.colors();
+        let (page, text) = self.colors();
         let dark = page.is_dark();
+        let ink = if text.contrast(page) >= 4.5 {
+            text
+        } else if rgb(0).contrast(page) > rgb(0xFFFFFF).contrast(page) {
+            rgb(0)
+        } else {
+            rgb(0xFFFFFF)
+        };
         // Rubric red, the colour scribes used for headings, lifted until it is legible.
         let mut accent = if dark { rgb(0xE08A76) } else { rgb(0xA63A26) };
-        for _ in 0..12 {
+        let far = if rgb(0).contrast(page) > rgb(0xFFFFFF).contrast(page) { rgb(0) } else { rgb(0xFFFFFF) };
+        for _ in 0..24 {
             if accent.contrast(page) >= 4.5 {
                 break;
             }
-            accent = accent.mix(if dark { rgb(0xFFFFFF) } else { rgb(0) }, 0.12);
+            accent = accent.mix(far, 0.12);
         }
         let muted = (66..=100).step_by(4).map(|t| page.mix(ink, t as f32 / 100.0)).find(|c| c.contrast(page) >= 4.5).unwrap_or(ink);
         let on = |c: Color| if c.contrast(rgb(0xFFFFFF)) >= 4.5 { rgb(0xFFFFFF) } else { rgb(0x16120F) };
         Palette {
             page,
+            text,
             ink,
             muted,
             faint: page.mix(ink, 0.4),
@@ -156,14 +169,27 @@ impl Look {
 mod tests {
     use super::*;
     #[test]
+    fn controls_stay_legible_with_any_custom_colours() {
+        for page in [0x000000, 0x2A2820, 0x777777, 0x808080, 0xFF0000, 0x00FF00, 0xFFFF00, 0xFFFFFF, 0x3366CC] {
+            for text in [0x000000, 0x2A2A28, page, 0x888888, 0xFFFFFF] {
+                let p = Look { theme: CUSTOM, custom: (rgb(page), rgb(text)), ..Look::default() }.palette();
+                assert_eq!(p.text, rgb(text));
+                for (what, c, on) in [("ink", p.ink, p.page), ("muted", p.muted, p.page), ("button", p.on_accent, p.accent)] {
+                    assert!(c.contrast(on) >= 4.4, "{what} on {page:06X} with {text:06X}: {}", c.contrast(on));
+                }
+                assert!(p.accent.contrast(p.page) >= 3.0, "accent on {page:06X}: {}", p.accent.contrast(p.page));
+            }
+        }
+    }
+    #[test]
     fn every_theme_is_readable() {
-        for theme in 0..THEMES.len() {
+        for (theme, named) in THEMES.iter().enumerate() {
             for (contrast, warmth) in [(0.85, 0.0), (1.0, 1.0), (0.4, 0.0), (0.4, 1.0)] {
                 let p = Look { theme, contrast, warmth, ..Look::default() }.palette();
-                assert!(p.ink.contrast(p.page) >= 4.5, "{} text {}", THEMES[theme].name, p.ink.contrast(p.page));
-                assert!(p.accent.contrast(p.page) >= 4.5, "{} accent", THEMES[theme].name);
-                assert!(p.on_accent.contrast(p.accent) >= 4.5, "{} button {}", THEMES[theme].name, p.on_accent.contrast(p.accent));
-                assert!(p.muted.contrast(p.page) >= 4.5, "{} muted {}", THEMES[theme].name, p.muted.contrast(p.page));
+                assert!(p.ink.contrast(p.page) >= 4.5, "{} text {}", named.name, p.ink.contrast(p.page));
+                assert!(p.accent.contrast(p.page) >= 4.5, "{} accent", named.name);
+                assert!(p.on_accent.contrast(p.accent) >= 4.5, "{} button {}", named.name, p.on_accent.contrast(p.accent));
+                assert!(p.muted.contrast(p.page) >= 4.5, "{} muted {}", named.name, p.muted.contrast(p.page));
             }
         }
     }

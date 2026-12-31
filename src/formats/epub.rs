@@ -334,7 +334,7 @@ pub fn read_nav(src: &str, base: &str, a: &mut Assembly) {
     let mut active = false;
     while let Some(t) = lx.next() {
         match t {
-            Tok::Open { name, attrs, .. } if name == "nav" => {
+            Tok::Open { name: "nav", attrs, .. } => {
                 active = a.doc.toc.is_empty() && attr_local(attrs, "type").is_none_or(|t| t.split_whitespace().any(|t| t == "toc"));
             }
             Tok::Close("nav") => active = false,

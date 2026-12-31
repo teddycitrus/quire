@@ -31,7 +31,7 @@ pub fn natural(a: &str, b: &str) -> Ordering {
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
                 let run = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
                 let (n, m) = (run(a), run(b));
-                let trim = |s: &[u8]| s.iter().position(|c| *c != b'0').map_or(s.len(), |p| p);
+                let trim = |s: &[u8]| s.iter().position(|c| *c != b'0').unwrap_or(s.len());
                 let (p, q) = (&a[trim(&a[..n])..n], &b[trim(&b[..m])..m]);
                 let o = p.len().cmp(&q.len()).then_with(|| p.cmp(q));
                 if o != Ordering::Equal {

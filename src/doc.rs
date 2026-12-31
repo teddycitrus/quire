@@ -229,7 +229,10 @@ pub struct Builder {
     space: bool,
     newline: bool,
     in_cell: bool,
+    /// Where the current table starts in `rows`, `blocks` and `spans`.
     table_row0: usize,
+    table_block0: usize,
+    table_span0: usize,
     next_col: u16,
     pending_gap: u8,
     pending_flags: u8,
@@ -423,7 +426,10 @@ impl Builder {
             self.space = false;
             return;
         }
-        if self.open {
+        if self.open && self.cur.kind == Kind::Row {
+            // Text directly inside a row, outside any cell, ends the row.
+            self.row_end();
+        } else if self.open {
             self.close();
         }
     }
@@ -492,12 +498,16 @@ impl Builder {
 
     pub fn table_begin(&mut self) {
         self.end();
-        self.table_row0 = self.rows.len();
+        // Rows that never had a table around them still form one.
+        self.table_end();
     }
 
     pub fn row_begin(&mut self) {
         self.row_end();
         self.end();
+        if self.rows.len() == self.table_row0 {
+            (self.table_block0, self.table_span0) = (self.blocks.len(), self.spans.len());
+        }
         self.cur = Block { kind: Kind::Row, data: self.rows.len() as u32, ..Block::default() };
         self.start_if_needed();
         self.rows.push(Row { table: self.tables.len() as u32, cell0: self.cells.len() as u32, cells: 0 });
@@ -572,34 +582,30 @@ impl Builder {
         let longest = cells.iter().map(|c| c.end - c.start).max().unwrap_or(0);
         let picture = self.spans.iter().rev().take_while(|s| s.start >= cells[0].start).any(|s| s.flags & IMAGE != 0);
         if cols == 1 || cols > 12 || longest > 1200 || (picture && cols < 4) {
-            let first = self.blocks.len() - rows.len();
-            let old: Vec<Block> = self.blocks.drain(first..).collect();
+            // Rebuild everything since the table began. Other paragraphs may sit between
+            // the rows, and one span may cover several lines of a cell.
+            let old: Vec<Block> = self.blocks.drain(self.table_block0..).collect();
+            let spans: Vec<Span> = self.spans.drain(self.table_span0..).collect();
             for b in old {
+                if b.kind != Kind::Row {
+                    self.unfold(b, &spans);
+                    continue;
+                }
                 let row = self.rows[b.data as usize];
                 let mut lead = b;
-                for c in &self.cells[row.cell0 as usize..row.cell0 as usize + row.cells as usize] {
+                for k in row.cell0 as usize..row.cell0 as usize + row.cells as usize {
+                    let c = self.cells[k];
                     let mut a = c.start;
-                    for p in self.text[c.start as usize..c.end as usize].split(|&u| u == 10) {
-                        let end = a + p.len() as u32;
-                        if end > a {
-                            let span0 = self.spans.partition_point(|s| s.end <= a) as u32;
-                            let only = (p.len() == 1 && p[0] == OBJ).then(|| self.spans.get(span0 as usize)).flatten();
-                            self.blocks.push(Block {
-                                start: a,
-                                end,
-                                span0,
-                                kind: if only.is_some() { Kind::Image } else { Kind::Para },
-                                data: only.map_or(NONE, |s| s.link),
-                                align: Align::Auto,
-                                gap: lead.gap,
-                                flags: lead.flags,
-                                indent: 0,
-                                ..Block::default()
-                            });
-                            lead.gap = 0;
-                            lead.flags = 0;
+                    while a < c.end {
+                        let line = &self.text[a as usize..c.end as usize];
+                        let n = line.iter().position(|&u| u == 10).unwrap_or(line.len()) as u32;
+                        let only = (n == 1 && line[0] == OBJ).then(|| spans.iter().find(|s| s.start == a && s.flags & IMAGE != 0)).flatten().map(|s| s.link);
+                        if n > 0 {
+                            let kind = if only.is_some() { Kind::Image } else { Kind::Para };
+                            self.unfold(Block { start: a, end: a + n, kind, data: only.unwrap_or(NONE), gap: lead.gap, flags: lead.flags, indent: 0, ..Block::default() }, &spans);
+                            (lead.gap, lead.flags) = (0, 0);
                         }
-                        a = end + 1;
+                        a += n + 1;
                     }
                 }
             }
@@ -614,13 +620,24 @@ impl Builder {
                 *v = v.max(if n < 24.0 { n } else { 24.0 + (n - 24.0).sqrt() * 3.0 });
             }
             self.tables.push(w.iter().map(|v| *v as u16).collect());
+            self.table_row0 = self.rows.len();
         }
     }
 
-    pub fn finish(&mut self) {
-        if self.in_cell || self.cur.kind == Kind::Row && self.open {
-            self.table_end();
+    /// Add a finished block with its share of `spans`.
+    fn unfold(&mut self, mut b: Block, spans: &[Span]) {
+        b.span0 = self.spans.len() as u32;
+        // Picture blocks carry their picture themselves.
+        if !matches!(b.kind, Kind::Image | Kind::Page) {
+            let own = spans.iter().filter(|s| s.start < b.end && s.end > b.start);
+            self.spans.extend(own.map(|s| Span { start: s.start.max(b.start), end: s.end.min(b.end), ..*s }));
         }
+        self.blocks.push(b);
+    }
+
+    pub fn finish(&mut self) {
+        self.end();
+        self.table_end();
         self.end();
     }
 }

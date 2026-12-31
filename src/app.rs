@@ -486,7 +486,7 @@ impl App {
 
     fn set_tint(&mut self, pdf: bool) {
         let l = &self.store.settings.look;
-        let t = (pdf && l.invert).then(|| (self.pal.page, self.pal.ink)).filter(|t| *t != (rgb(0xFFFFFF), rgb(0)));
+        let t = (pdf && l.invert).then_some((self.pal.page, self.pal.text)).filter(|t| *t != (rgb(0xFFFFFF), rgb(0)));
         if t != self.pics.tint {
             self.pics.clear();
             self.pics.tint = t;
@@ -558,7 +558,11 @@ impl App {
                 self.history.remove(0);
             }
         }
-        if pos == u32::MAX { b.view.goto_end() } else { b.view.goto(pos) }
+        if pos == u32::MAX {
+            b.view.goto_end()
+        } else {
+            b.view.goto(pos)
+        }
         self.moved();
     }
 
@@ -1200,7 +1204,7 @@ fn fold(c: u16) -> u16 {
         10 | 0xA0 => 32,
         0..=0x7F => c,
         0x2018 | 0x2019 | 0x201B => 0x27,
-        0x201C | 0x201D | 0x201E => 0x22,
+        0x201C..=0x201E => 0x22,
         0x2010..=0x2015 => 0x2D,
         0xC0..=0xC5 | 0xE0..=0xE5 | 0x100..=0x105 => 0x61,
         0xC7 | 0xE7 | 0x106..=0x10D => 0x63,

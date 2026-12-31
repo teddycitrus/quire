@@ -480,7 +480,7 @@ impl App {
             }
             self.g.circle(track.x + track.w * t, track.cy(), 4.0 + 3.0 * grow, p.accent);
         }
-        if (hot || held) && b.view.doc.len() > 0 {
+        if (hot || held) && !b.view.doc.is_empty() {
             let d = &b.view.doc;
             let pos = (at * len) as u32;
             let s = if d.is_paged() { format!("Page {}", d.block_at(pos) + 1) } else { d.toc_at(pos).map_or(pct(at), |i| format!("{}  {}", d.toc[i].title, pct(at))) };
@@ -863,6 +863,8 @@ impl App {
         // Page colours.
         let n = THEMES.len() + 1;
         let cols = 4;
+        // The swatch keeps its label even when the chosen pair cannot be read.
+        let legible = |page: Color, ink: Color| if ink.contrast(page) >= 3.0 { ink } else { rgb(if page.is_dark() { 0xFFFFFF } else { 0 }) };
         let sw = (r.w - 10.0 * (cols - 1) as f32) / cols as f32;
         let grid = row(2.0 * 52.0 + 14.0);
         for i in 0..n {
@@ -884,7 +886,7 @@ impl App {
                 },
                 if on { 2.0 } else { self.g.hair().max(1.0) },
             );
-            self.ui.label_center(&self.g, c, if i == CUSTOM { "Custom" } else { "Aa" }, if i == CUSTOM { Font::Small } else { Font::Title }, ink);
+            self.ui.label_center(&self.g, c, if i == CUSTOM { "Custom" } else { "Aa" }, if i == CUSTOM { Font::Small } else { Font::Title }, legible(page, ink));
             if self.ui.ring && self.ui.focus == k {
                 self.g.stroke_round(c.inset(-3.0, -3.0), 11.0, p.accent, 2.0);
             }
@@ -1201,7 +1203,7 @@ impl App {
         if let Some(v) = self.ui.slider(&self.g, id("panel-rate"), c, "Speed", &format!("{rate:.1}x"), rate, 0.5, 3.0, 0.1) {
             self.set_rate((v * 10.0).round() / 10.0);
         }
-        let chosen = self.store.settings.voice.clone();
+        let chosen = self.speech.voice().or(self.store.settings.voice.as_ref()).cloned();
         let mut pick: Option<Voice> = None;
         let mut voice = |a: &mut App, c: Rect, engine: &str, vid: &str, name: &str, note: &str| {
             let on = chosen.as_ref().is_some_and(|v| v.engine == engine && v.id == vid);
@@ -1266,9 +1268,8 @@ impl App {
             let enter = self.ui.focus == id("key") && self.ui.edits.contains(&Edit::Enter);
             let save = self.ui.outline(&self.g, id("save-key"), rect(c.right() - 66.0, c.y, 66.0, 34.0), "Save");
             if (enter || save) && !k.trim().is_empty() {
-                if eleven::set_key(&k) {
+                if self.speech.set_key(&k) {
                     k.clear();
-                    self.speech.load_eleven();
                 } else {
                     self.toast("The key could not be saved");
                 }
@@ -1299,8 +1300,7 @@ impl App {
             row(6.0);
             let c = row(40.0);
             if self.ui.outline(&self.g, id("forget-key"), rect(c.x, c.y, c.w, 34.0), "Forget key") {
-                eleven::forget_key();
-                self.speech.load_eleven();
+                self.speech.forget_key();
                 self.dirty = true;
             }
         }
