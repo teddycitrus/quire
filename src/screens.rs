@@ -250,7 +250,7 @@ impl App {
         let dock = self.dock_rect(area);
 
         // Tell the page which parts of it are hidden.
-        let mut cover = vec![side, panel, dock];
+        let mut cover = vec![side, panel, dock, self.offer_rect()];
         if bars {
             cover.push(rect(0.0, 0.0, w, TOP));
             cover.push(rect(area.x, h - BOTTOM, area.w, BOTTOM));
@@ -260,8 +260,10 @@ impl App {
         self.ui.covered.clear();
 
         if bars {
+            self.ui.covered.push(self.offer_rect());
             self.top_bar(w);
             self.bottom_bar(rect(area.x, h - BOTTOM, area.w, BOTTOM));
+            self.ui.covered.clear();
         }
         self.dock(dock);
         self.left_side(side);
@@ -607,7 +609,7 @@ impl App {
     fn auto_dock(&mut self, mut c: Rect) {
         let p = self.pal;
         let steps = self.store.settings.steps;
-        let (paused, learning) = self.auto.as_ref().map_or((false, None), |a| (a.paused, a.learn.as_ref().map(|l| l.presses)));
+        let paused = self.auto.as_ref().is_some_and(|a| a.paused);
         let mut top = c.take_top(38.0);
         c.take_top(6.0);
         let b = top.take_left(38.0);
@@ -632,6 +634,14 @@ impl App {
         top.take_left(8.0);
         top.take_right(6.0);
         let mut low = c.take_top(34.0);
+        let again = if steps { low.take_right(if low.w > 440.0 { 104.0 } else { 0.0 }) } else { top.take_right(104.0).inset(0.0, 2.0) };
+        if again.w > 80.0 {
+            let learning = self.store.settings.learning;
+            if self.ui.button(&self.g, id("learn"), again, "", "Learn pace", learning) {
+                return self.learn_pace();
+            }
+            self.ui.tip(id("learn"), again, if learning { "Learning from how you read by yourself" } else { "Set the pace from how you read by yourself" });
+        }
         if !steps {
             let wpm = self.store.settings.wpm;
             let v = low.take_right(120.0);
@@ -646,11 +656,7 @@ impl App {
         }
         let key = self.store.settings.keys.label(Action::Step);
         let next = top.inset(0.0, 2.0);
-        let hit = match learning {
-            Some(n) => self.ui.primary(&self.g, id("next-block"), next, &format!("Press {key} as you read ({n} of {PRESSES})")),
-            None => self.ui.outline(&self.g, id("next-block"), next, &format!("Next block ({key})")),
-        };
-        if hit {
+        if self.ui.outline(&self.g, id("next-block"), next, &format!("Next block ({key})")) {
             return self.next_block();
         }
         // Pages always turn whole, so there is nothing to choose there.
@@ -662,16 +668,9 @@ impl App {
             }
             low.take_left(8.0);
         }
-        let again = low.take_right(if low.w > 280.0 { 104.0 } else { 0.0 });
-        if again.w > 0.0 {
-            if self.ui.button(&self.g, id("learn"), again, "", "Learn pace", learning.is_some()) {
-                self.learn_pace();
-            }
-            self.ui.tip(id("learn"), again, "Set the pace from how fast you read");
-        }
         let secs = self.store.settings.step_secs;
         let v = low.take_right(52.0);
-        let shown = if learning.is_some() { "...".to_string() } else { secs.map_or(String::new(), |s| if s < 10.0 { format!("{s:.1} s") } else { format!("{s:.0} s") }) };
+        let shown = secs.map_or(String::new(), |s| if s < 10.0 { format!("{s:.1} s") } else { format!("{s:.0} s") });
         self.ui.label_center(&self.g, v, &shown, Font::Body, p.ink);
         let track = rect(low.x + 4.0, low.y + 7.0, (low.w - 8.0).max(20.0), 20.0);
         if let Some(v) = self.ui.track(&self.g, id("pace"), track, secs.unwrap_or(15.0), 2.0, 120.0, 1.0) {
@@ -1465,7 +1464,44 @@ impl App {
 
     // ---- messages ----
 
+    /// Where the reader is told that their pace has been learned: over the progress bar, so
+    /// that no text is hidden.
+    fn offer_rect(&self) -> Rect {
+        if self.offer.is_none() || self.notice.is_some() {
+            return Rect::default();
+        }
+        let (w, h) = self.g.size();
+        let bw = (w - 16.0).min(500.0);
+        rect(((w - bw) / 2.0).round(), h - BOTTOM + 1.0, bw, BOTTOM - 4.0)
+    }
+
+    fn offer(&mut self) {
+        let r = self.offer_rect();
+        if r.w == 0.0 {
+            return;
+        }
+        let p = self.pal;
+        self.g.fill_round(r, 10.0, p.panel);
+        self.g.stroke_round(r, 10.0, p.page.mix(p.ink, 0.22), self.g.hair().max(1.0));
+        let mut c = r.inset(5.0, 5.0);
+        let close = c.take_right(34.0);
+        if self.ui.button(&self.g, id("offer-close"), close, icon::CLOSE, "", false) {
+            self.offer = None;
+            self.dirty = true;
+        }
+        c.take_right(4.0);
+        let key = self.with_key(Action::AutoScroll, "Try it");
+        let go = c.take_right(92.0);
+        if self.ui.primary(&self.g, id("offer-try"), go, &key) {
+            return self.auto_scroll();
+        }
+        c.take_left(12.0);
+        c.take_right(8.0);
+        self.ui.label(&self.g, c, if c.w > 300.0 { "Auto-scroll now matches your reading pace" } else { "Auto-scroll matches your pace" }, Font::Body, p.ink);
+    }
+
     fn messages(&mut self) {
+        self.offer();
         let (w, h) = self.g.size();
         let p = self.pal;
         if self.loading.is_some() {

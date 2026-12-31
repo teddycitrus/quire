@@ -82,6 +82,8 @@ pub struct Settings {
     pub amount: Amount,
     /// Seconds between jumps, once chosen or learned from the reader.
     pub step_secs: Option<f32>,
+    /// Still finding out how fast the reader is, from how they read by themselves.
+    pub learning: bool,
     pub voice: Option<Voice>,
     pub rate: f32,
     /// Which ElevenLabs model to pay for.
@@ -106,6 +108,7 @@ impl Default for Settings {
             steps: false,
             amount: Amount::Half,
             step_secs: None,
+            learning: true,
             voice: None,
             rate: 1.0,
             eleven_model: String::new(),
@@ -308,6 +311,7 @@ fn settings(j: &Json) -> Settings {
             Some("screen") => Amount::Screen,
             _ => Amount::Half,
         },
+        learning: b(j, "learning-pace", d.learning),
         step_secs: j.get("step-seconds").num().map(|v| (v as f32).clamp(1.0, 600.0)),
         voice: v.get("engine").str().map(|e| Voice { engine: e.into(), id: v.get("id").str().unwrap_or("").into(), name: v.get("name").str().unwrap_or("").into() }),
         rate: f(j, "speech-rate", d.rate, 0.5, 3.0),
@@ -375,6 +379,7 @@ fn settings_json(s: &Settings) -> Json {
             .into(),
         ),
         ("step-seconds", opt(s.step_secs)),
+        ("learning-pace", s.learning.into()),
         ("voice", s.voice.as_ref().map_or(Json::Null, |v| obj([("engine", v.engine.as_str().into()), ("id", v.id.as_str().into()), ("name", v.name.as_str().into())]))),
         ("speech-rate", s.rate.into()),
         ("elevenlabs-model", s.eleven_model.as_str().into()),
@@ -545,7 +550,7 @@ mod tests {
         s.settings.auto_night = AutoNight::Hours;
         (s.settings.asked, s.settings.chosen) = (Some(false), 1798693322.0);
         s.settings.hours = (22.5, 6.25);
-        (s.settings.steps, s.settings.amount, s.settings.step_secs) = (true, Amount::Lines, Some(12.5));
+        (s.settings.steps, s.settings.amount, s.settings.step_secs, s.settings.learning) = (true, Amount::Lines, Some(12.5), false);
         s.settings.keys.rebind(Action::Listen, Combo { vk: 0x51, ctrl: true, shift: false, alt: false });
         s.settings.voice = Some(Voice { engine: "windows".into(), id: "x".into(), name: "Zira \"US\"".into() });
         s.settings.window = Some((-8, 10, 900, 700, true));
@@ -616,9 +621,19 @@ mod tests {
         for pos in 0..20 {
             a.save_book_soon(&Book { pos, ..mk("three", 3.0) });
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        // A busy PC can take a while, but the last one has to win.
+        let mut last = None;
+        for _ in 0..500 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            b.reload_books();
+            last = b.books.iter().find(|b| b.id == "three").map(|b| b.pos);
+            if last == Some(19) {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
         b.reload_books();
-        assert_eq!(b.books.iter().find(|b| b.id == "three").map(|b| b.pos), Some(19));
+        assert_eq!((last, b.books.iter().find(|b| b.id == "three").map(|b| b.pos)), (Some(19), Some(19)));
         let _ = std::fs::remove_dir_all(d.data.parent().unwrap());
     }
 }

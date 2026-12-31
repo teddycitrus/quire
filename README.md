@@ -57,6 +57,7 @@
       <a href="#usage">Usage</a>
       <ul>
         <li><a href="#keyboard">Keyboard</a></li>
+        <li><a href="#your-pace">Your Pace</a></li>
         <li><a href="#listening">Listening</a></li>
         <li><a href="#where-things-are-kept">Where Things Are Kept</a></li>
       </ul>
@@ -87,8 +88,9 @@ Direct2D. There is no browser inside.
 * **Scroll or turn pages**, with two pages side by side on wide windows.
 * **Auto-scroll, smooth or in steps.** Smooth glides at a speed set in words per
   minute. Steps keeps the page still, then jumps four lines, half a screen or a
-  full one. Press S a few times as you read and it carries on at your pace, or
-  set the seconds yourself.
+  full one.
+* **Learns your pace.** Read a book by yourself for a few minutes and Quire sets
+  both kinds of auto-scroll to your speed, then tells you.
 * **Read aloud** with every word highlighted, using Windows voices, natural
   voices that run on your PC, or your own ElevenLabs key.
 * **Find** ignores case, accents and curly quotes.
@@ -301,7 +303,7 @@ to change the text size.
 | Ctrl+F, F3 | Find, next result |
 | V | Switch between scrolling and pages |
 | A | Auto-scroll |
-| S | Next block, and learn the pace for steps |
+| S | Next block |
 | L | Listen |
 | `,` and `.` | Previous or next sentence |
 | `-` and `=` | Slower or faster scrolling or speech |
@@ -310,6 +312,17 @@ to change the text size.
 | F11, F | Full screen |
 
 All of them can be changed in Settings: click an action, then press a key.
+
+### Your Pace
+
+Open a book and read, moving through it however you like. After two to five
+minutes a message says that auto-scroll matches your pace, with a button to try
+it. Breaks, jumping around and leafing through are left out. Only the resulting
+speed is stored, in the settings file on your PC.
+
+From then on the pace is yours to change with the slider or with `-` and `=`.
+**Learn pace** in the auto-scroll bar measures it again. PDF pages and comics are
+pictures, so reading those is not measured.
 
 ### Listening
 

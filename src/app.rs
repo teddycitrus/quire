@@ -7,6 +7,7 @@ use crate::geom::*;
 use crate::gfx::{self, Gfx};
 use crate::keys::*;
 use crate::look::*;
+use crate::pace::{Pace, Speed};
 use crate::pics::Pics;
 use crate::speech::Speech;
 use crate::store::*;
@@ -103,21 +104,7 @@ pub struct Auto {
     /// Smoothed DIPs per character.
     pub rate: f32,
     pub carry: f32,
-    /// Set while the reader's own pace is being measured.
-    pub learn: Option<Learn>,
 }
-
-/// Times the reader's own presses to find out how long a block takes them.
-#[derive(Default)]
-pub struct Learn {
-    pub presses: usize,
-    /// Seconds since the last press.
-    since: f32,
-    gaps: Vec<f32>,
-}
-
-/// Presses needed before auto-scroll takes over: three gaps to average.
-pub const PRESSES: usize = 4;
 
 #[derive(Default)]
 pub struct Find {
@@ -145,6 +132,9 @@ pub struct App {
     pub hsv: (f32, f32, f32),
     pub glide: f32,
     pub auto: Option<Auto>,
+    pub pace: Pace,
+    /// Seconds for which the reader is still told that their pace has been learned.
+    pub offer: Option<f32>,
     /// Where new text begins after a jump, and how long the mark stays, 1 to 0.
     pub mark: Option<(u32, f32)>,
     pub speech: Speech,
@@ -264,6 +254,8 @@ impl App {
             hsv: (0.0, 0.0, 0.0),
             glide: 0.0,
             auto: None,
+            pace: Pace::default(),
+            offer: None,
             mark: None,
             speech,
             find: Find::default(),
@@ -447,6 +439,8 @@ impl App {
         self.book = None;
         self.pics.clear();
         self.auto = None;
+        self.offer = None;
+        self.pace.pause();
         self.mark = None;
         self.sel = None;
         self.drag = None;
@@ -889,6 +883,10 @@ impl App {
                 if self.speech.active() {
                     let r = ((self.store.settings.rate + d * 0.1) * 10.0).round() / 10.0;
                     self.set_rate(r.clamp(0.5, 3.0));
+                } else if let Some(s) = self.store.settings.step_secs.filter(|_| self.store.settings.steps) {
+                    let s = (s * 1.1f32.powf(-d)).clamp(1.0, 600.0);
+                    self.set_pace(s);
+                    self.toast(format!("Moving on every {}", seconds(s)));
                 } else {
                     self.store.settings.wpm = (self.store.settings.wpm + d * 20.0).clamp(60.0, 1000.0);
                     let s = format!("{:.0} words per minute", self.store.settings.wpm);
@@ -934,9 +932,18 @@ impl App {
     }
 
     fn start_auto(&mut self) {
-        let s = &self.store.settings;
-        let learn = (s.steps && s.step_secs.is_none()).then(Learn::default);
-        self.auto = Some(Auto { paused: false, left: 0.0, rate: 0.0, carry: 0.0, learn });
+        self.offer = None;
+        if self.store.settings.steps && self.store.settings.step_secs.is_none() {
+            // Until the reader's own speed is known, use the one that gliding uses.
+            let shown = self.book.as_mut().map_or(0, |b| {
+                b.view.compose();
+                b.view.last_visible().saturating_sub(b.view.first_visible())
+            });
+            // Title pages and pictures say little about the pages that follow.
+            let secs = self.block_secs(Speed { cps: self.store.settings.wpm / 10.0, screen: (shown as f32).max(600.0) });
+            self.store.settings.step_secs = Some(secs);
+        }
+        self.auto = Some(Auto { paused: false, left: 0.0, rate: 0.0, carry: 0.0 });
     }
 
     pub fn set_steps(&mut self, on: bool) {
@@ -945,75 +952,84 @@ impl App {
         self.start_auto();
     }
 
-    /// Measure the reader's pace again.
+    /// Measure the reader's pace again, starting now.
     pub fn learn_pace(&mut self) {
-        self.start_auto();
-        self.auto.as_mut().unwrap().learn = Some(Learn::default());
-        self.dirty = true;
+        self.auto = None;
+        self.pace.restart();
+        self.store.settings.learning = true;
+        self.settings_changed();
+        self.toast("Read on as usual. Auto-scroll will match your pace in a few minutes");
+        self.toast.as_mut().unwrap().1 = 5.0;
+    }
+
+    /// Watch the reader move through the book by themselves, and set auto-scroll to match.
+    fn watch_pace(&mut self, dt: f32) {
+        self.pace.clock += dt as f64;
+        if !self.store.settings.learning {
+            return;
+        }
+        let busy = self.auto.is_some() || self.speech.active() || self.panel != Panel::None || self.loading.is_some();
+        // Pages that are pictures do not say how much there is to read on them.
+        let Some(b) = self.book.as_mut().filter(|b| !busy && !b.view.fixed()) else { return self.pace.pause() };
+        b.view.compose();
+        let Some(s) = self.pace.see(b.view.first_visible(), b.view.last_visible()) else { return };
+        let secs = self.block_secs(s);
+        let set = &mut self.store.settings;
+        // Six characters per word including the space.
+        set.wpm = (s.cps * 10.0).round().clamp(40.0, 700.0);
+        (set.step_secs, set.learning) = (Some(secs), false);
+        self.offer = Some(60.0);
+        self.settings_changed();
+    }
+
+    /// Lines in one step of the auto-scroll, on a page this high.
+    fn block_lines(&self, m: Amount, h: f32) -> f32 {
+        let Some(b) = &self.book else { return 10.0 };
+        let n = (h / (b.view.look.size * b.view.look.line)).max(4.0);
+        match m {
+            _ if b.view.look.paged => n,
+            Amount::Lines => 4.0,
+            Amount::Half => n / 2.0,
+            Amount::Screen => n,
+        }
+    }
+
+    /// Seconds one step should wait for someone who reads at this speed. The bar with the
+    /// controls takes some of the page.
+    fn block_secs(&self, s: Speed) -> f32 {
+        let h = self.book.as_ref().map_or(600.0, |b| b.view.area.h);
+        let part = self.block_lines(self.store.settings.amount, h - DOCK_AUTO) / self.block_lines(Amount::Screen, h);
+        (s.screen * part / s.cps).clamp(1.0, 600.0)
     }
 
     /// Use a pace picked by hand.
     pub fn set_pace(&mut self, secs: f32) {
         self.store.settings.step_secs = Some(secs);
         if let Some(a) = &mut self.auto {
-            (a.learn, a.left) = (None, secs);
+            a.left = secs;
         }
         self.settings_changed();
     }
 
     pub fn set_amount(&mut self, to: Amount) {
-        // A learned pace is per block, so it changes along with the size of the block.
-        let lines = |a: &App, m: Amount| {
-            let n = a.book.as_ref().map_or(20.0, |b| (b.view.area.h / (b.view.look.size * b.view.look.line)).max(4.0));
-            match m {
-                Amount::Lines => 4.0,
-                Amount::Half => (n / 2.0).max(1.0),
-                Amount::Screen => n,
-            }
-        };
-        let k = lines(self, to) / lines(self, self.store.settings.amount);
+        // The pace is per block, so it changes along with the size of the block.
+        let h = self.book.as_ref().map_or(600.0, |b| b.view.area.h);
+        let k = self.block_lines(to, h) / self.block_lines(self.store.settings.amount, h);
         let s = &mut self.store.settings;
         s.amount = to;
         s.step_secs = s.step_secs.map(|t| (t * k).clamp(1.0, 600.0));
         if let Some(a) = &mut self.auto {
             a.left = 0.0;
-            if let Some(l) = &mut a.learn {
-                *l = Learn::default();
-            }
         }
         self.settings_changed();
     }
 
-    /// Show the next block at once. Pressed a few times while reading, it also teaches
-    /// auto-scroll the reader's pace, which then takes over.
+    /// Show the next block at once.
     pub fn next_block(&mut self) {
-        if self.book.is_none() {
-            return;
-        }
         if self.auto.is_none() {
             self.speech.stop();
-            self.store.settings.steps = true;
-            self.learn_pace();
         }
         self.jump_block();
-        let Some(l) = self.auto.as_mut().and_then(|a| a.learn.as_mut()) else { return };
-        // Two quick presses are one decision, and a long break is not reading.
-        if l.presses > 0 && l.since < 0.4 {
-            return;
-        }
-        if l.since > 240.0 {
-            *l = Learn::default();
-        }
-        if l.presses > 0 {
-            l.gaps.push(l.since);
-        }
-        l.presses += 1;
-        l.since = 0.0;
-        if l.presses >= PRESSES {
-            let secs = l.gaps.iter().sum::<f32>() / l.gaps.len() as f32;
-            self.set_pace(secs.clamp(1.0, 600.0));
-            self.toast(format!("Moving on every {}", seconds(secs)));
-        }
     }
 
     fn jump_block(&mut self) {
@@ -1184,9 +1200,6 @@ impl App {
             0x20 if !k.ctrl && !k.shift && self.speech.active() => return self.speech.toggle(),
             0x20 if !k.ctrl && !k.shift && self.auto.is_some() => {
                 let a = self.auto.as_mut().unwrap();
-                if a.learn.is_some() {
-                    return self.next_block();
-                }
                 a.paused = !a.paused;
                 return;
             }
@@ -1203,7 +1216,7 @@ impl App {
             self.pop = Pop::None;
         } else if self.ui.ring {
             self.ui.blur();
-        } else if self.notice.take().is_some() || self.sel.take().is_some() {
+        } else if self.notice.take().is_some() || self.offer.take().is_some() || self.sel.take().is_some() {
         } else if self.panel != Panel::None {
             self.panel = Panel::None;
         } else if self.side != Side::None {
@@ -1261,9 +1274,7 @@ impl App {
         if let Some(a) = self.auto.as_ref().filter(|a| !a.paused) {
             // Exactly when the text has moved far enough to look different.
             let speed = self.store.settings.wpm * 6.0 / 60.0 * a.rate;
-            t = t.min(if a.learn.is_some() {
-                0.25
-            } else if self.store.settings.steps || self.book.as_ref().is_some_and(|b| b.view.look.paged) {
+            t = t.min(if self.store.settings.steps || self.book.as_ref().is_some_and(|b| b.view.look.paged) {
                 a.left.clamp(0.02, 5.0)
             } else if speed > 0.0 {
                 ((0.25 / self.g.scale - a.carry) / speed).clamp(0.004, 0.1)
@@ -1273,6 +1284,9 @@ impl App {
         }
         if let Some(s) = self.speech.next_change() {
             t = t.min(s);
+        }
+        if let Some(s) = self.offer {
+            t = t.min(s.clamp(0.01, 4.0));
         }
         if self.full && self.idle < 2.5 {
             t = t.min(2.6 - self.idle);
@@ -1300,6 +1314,13 @@ impl App {
             t.1 -= dt;
             if t.1 <= 0.0 {
                 self.toast = None;
+                self.dirty = true;
+            }
+        }
+        if let Some(t) = &mut self.offer {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.offer = None;
                 self.dirty = true;
             }
         }
@@ -1339,6 +1360,7 @@ impl App {
             self.dirty = true;
             self.follow_speech();
         }
+        self.watch_pace(dt);
     }
 
     fn follow_speech(&mut self) {
@@ -1370,10 +1392,6 @@ impl App {
             return;
         }
         if self.store.settings.steps {
-            if let Some(l) = &mut a.learn {
-                l.since += dt;
-                return;
-            }
             // Moving by hand starts the wait for the next block again.
             if a.left <= 0.0 || self.glide != 0.0 {
                 a.left = self.store.settings.step_secs.unwrap_or(15.0);

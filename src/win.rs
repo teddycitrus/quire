@@ -237,6 +237,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_ACTIVATE => {
                 if w.0 & 0xFFFF != 0 {
                     with(|a| a.sync_settings());
+                } else {
+                    with(|a| a.pace.pause());
                 }
                 return DefWindowProcW(h, m, w, l);
             }
@@ -488,7 +490,9 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             if moving && !IsIconic(h).as_bool() {
                 if idle {
                     // Do not count the time spent asleep as animation time.
-                    CLOCK.set(Some(Instant::now()));
+                    let now = Instant::now();
+                    let slept = CLOCK.replace(Some(now)).map_or(0.0, |t| (now - t).as_secs_f64());
+                    with(|a| a.pace.clock += slept);
                     idle = false;
                 }
                 if !ready.is_invalid() {
@@ -504,7 +508,10 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             if wait != u32::MAX {
                 let now = Instant::now();
                 let dt = CLOCK.replace(Some(now)).map_or(0.0, |t| (now - t).as_secs_f32());
-                with(|a| a.tick(dt.min(5.0)));
+                with(|a| {
+                    a.pace.clock += (dt - 5.0).max(0.0) as f64;
+                    a.tick(dt.min(5.0));
+                });
             }
         }
         shell::quit()

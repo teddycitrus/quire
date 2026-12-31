@@ -431,9 +431,10 @@ fn day_and_night_keep_their_own_settings() {
 }
 
 #[test]
-fn steps_learn_the_readers_pace_and_stay_still_between() {
+fn the_pace_is_learned_from_ordinary_reading() {
     let root = std::env::temp_dir().join(format!("quire-steps-{}", std::process::id()));
-    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    let dirs = || Dirs { data: root.join("d"), cache: root.join("c") };
+    let mut a = App::new(gfx(), Store::load(dirs()), Arc::new(|| {})).unwrap();
     a.speech.sandbox = true;
     let run = |a: &mut App, secs: f32| {
         for _ in 0..(secs * 20.0).round() as u32 {
@@ -441,33 +442,83 @@ fn steps_learn_the_readers_pace_and_stay_still_between() {
             a.frame(0.05);
         }
     };
+    let key = |vk: u16| Ev::Key(Combo { vk, ctrl: false, shift: false, alt: false });
+    let place = |a: &mut App| {
+        let v = &mut a.book.as_mut().unwrap().view;
+        v.compose();
+        (v.first_visible(), v.frags[0].block, v.frags[0].y)
+    };
+    let shown = |a: &mut App| {
+        let v = &mut a.book.as_mut().unwrap().view;
+        v.compose();
+        (v.last_visible() - v.first_visible()) as f32
+    };
     a.open(sample("sample.epub"));
     while a.loading.is_some() {
         run(&mut a, 0.1);
     }
-    let s_key = Ev::Key(Combo { vk: b'S' as u16, ctrl: false, shift: false, alt: false });
-    let place = |a: &mut App| {
-        let v = &mut a.book.as_mut().unwrap().view;
-        v.compose();
-        (v.anchor, v.frags[0].block, v.frags[0].y)
-    };
-    // Four presses, 6, 8 and 10 seconds apart. A double tap moves on but is not timed.
-    a.event(s_key);
-    assert!(a.auto.as_ref().unwrap().learn.is_some());
-    run(&mut a, 0.2);
-    a.event(s_key);
-    assert_eq!(a.auto.as_ref().unwrap().learn.as_ref().unwrap().presses, 1);
-    for gap in [6.0, 8.0, 10.0] {
-        assert!(a.store.settings.step_secs.is_none());
-        let before = place(&mut a);
-        run(&mut a, gap);
-        assert_eq!(place(&mut a), before, "nothing moves while the pace is being learned");
-        a.event(s_key);
-        assert!(place(&mut a).0 > before.0);
+    a.look(|l| l.size = 30.0);
+    a.store.settings.steps = true;
+
+    // Auto-scroll works before anything is known, and does not count as reading.
+    a.event(key(b'A' as u16));
+    let guess = a.store.settings.step_secs.expect("a pace to begin with");
+    run(&mut a, guess * 1.5);
+    a.event(key(b'A' as u16));
+    assert!(a.auto.is_none() && a.store.settings.learning && a.offer.is_none());
+    a.event(key(0x24));
+    run(&mut a, 2.0);
+
+    // Read by hand at 24 characters a second, down to the last line before moving on with
+    // page down, the wheel or one block. The program sleeps while nothing happens.
+    let cps = 24.0;
+    let mut spent = 0.0;
+    let mut came = shown(&mut a);
+    for i in 0..60 {
+        let secs = (came / cps).max(1.5);
+        run(&mut a, 1.5);
+        if a.offer.is_some() {
+            break;
+        }
+        a.pace.clock += (secs - 1.5) as f64;
+        spent += secs;
+        assert!(a.auto.is_none(), "it began to scroll before it was asked to");
+        let end = a.book.as_ref().unwrap().view.last_visible();
+        match i % 3 {
+            0 => a.event(key(0x22)),
+            1 => {
+                a.event(Ev::Move(700.0, 400.0));
+                a.event(Ev::Wheel { dy: -240.0, dx: 0.0, ctrl: false });
+            }
+            _ => a.event(key(b'S' as u16)),
+        }
+        run(&mut a, 0.6);
+        came = (a.book.as_ref().unwrap().view.last_visible() - end) as f32;
+        assert!(!a.book.as_mut().unwrap().view.at_end(), "the sample is too short");
     }
-    let pace = a.store.settings.step_secs.expect("learned");
-    assert!((pace - 8.0).abs() < 0.3, "average of 6, 8 and 10 is not {pace}");
-    // Now it goes on alone: still for the whole wait, then one jump, no gliding.
+    assert!(a.offer.is_some(), "nothing learned in {spent:.0} s");
+    assert!((80.0..420.0).contains(&spent), "took {spent:.0} s");
+    let s = a.store.settings.clone();
+    assert!(!s.learning && (s.wpm / (cps * 10.0) - 1.0).abs() < 0.15, "{} words a minute", s.wpm);
+
+    // The reader is told, and accepts. One step takes as long as reading it does.
+    let place_of = |a: &App| (a.g.size().0 / 2.0 + 250.0 - 5.0 - 34.0 - 4.0 - 46.0, a.g.size().1 - 24.0);
+    let (x, y) = place_of(&a);
+    let before = place(&mut a);
+    a.event(Ev::Move(x, y));
+    a.frame(0.05);
+    a.event(Ev::Down { clicks: 1, shift: false });
+    a.event(Ev::Up);
+    assert!(a.auto.is_some() && a.offer.is_none(), "the button does not start auto-scroll");
+    assert_eq!(place(&mut a), before, "the click went through to the page");
+    let pace = s.step_secs.unwrap();
+    run(&mut a, 0.1);
+    let want = shown(&mut a) / 2.0 / cps;
+    assert!((pace / want - 1.0).abs() < 0.45, "{pace} s for a block that takes {want} s");
+
+    // It goes on alone: still for the whole wait, then one jump, no gliding.
+    a.event(key(0x24));
+    a.auto.as_mut().unwrap().left = pace;
     for _ in 0..3 {
         let before = place(&mut a);
         run(&mut a, pace - 0.4);
@@ -479,15 +530,61 @@ fn steps_learn_the_readers_pace_and_stay_still_between() {
         assert_eq!(place(&mut a), after, "it kept sliding");
         a.auto.as_mut().unwrap().left = pace;
     }
-    // Pausing holds, a pace by hand is used as is, and it stops at the end of the book.
-    a.event(Ev::Key(Combo { vk: 0x20, ctrl: false, shift: false, alt: false }));
+    // Pausing holds.
+    a.event(key(0x20));
     let held = place(&mut a);
     run(&mut a, 20.0);
     assert_eq!(place(&mut a), held);
-    a.event(Ev::Key(Combo { vk: 0x20, ctrl: false, shift: false, alt: false }));
+    a.event(key(0x20));
+    // From here on the pace belongs to the reader: the keys and the slider change it, and
+    // more reading does not. That survives a restart.
+    a.event(key(0xBB));
+    assert!(a.store.settings.step_secs.unwrap() < pace);
     a.set_pace(2.0);
+    a.save_now();
+    let b = Store::load(dirs()).settings;
+    assert_eq!((b.step_secs, b.learning), (Some(2.0), false));
+    // It stops at the end of the book.
     run(&mut a, 600.0);
     assert!(a.auto.is_none() && a.book.as_mut().unwrap().view.at_end());
+    // Asking for it learns again.
+    a.learn_pace();
+    assert!(a.store.settings.learning && a.auto.is_none());
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn learning_the_pace_wakes_nothing_and_ignores_pictures() {
+    let root = std::env::temp_dir().join(format!("quire-pace-{}", std::process::id()));
+    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    a.store.settings.auto_night = AutoNight::Off;
+    for n in ["sample.epub", "sample.cbz"] {
+        a.open(sample(n));
+        for _ in 0..2000 {
+            a.tick(0.05);
+            a.frame(0.05);
+            if a.loading.is_none() && !a.pics.busy() && !a.moving() && a.sleep_ms() == u32::MAX {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!((a.moving(), a.sleep_ms()), (false, u32::MAX), "{n}: busy while the reader reads");
+    }
+    for _ in 0..60 {
+        a.act(Action::PrevPage);
+        a.act(Action::Start);
+        for _ in 0..4 {
+            a.act(Action::NextPage);
+            for _ in 0..30 {
+                a.tick(0.05);
+                a.frame(0.05);
+            }
+            a.pace.clock += 30.0;
+        }
+    }
+    assert!(a.store.settings.learning && a.offer.is_none(), "learned a reading speed from pictures");
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }
