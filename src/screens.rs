@@ -319,7 +319,7 @@ impl App {
             p.wait = None;
         } else if let Some(t) = &mut p.wait {
             *t += dt;
-            if *t + 0.001 >= p.needs() {
+            if *t + 0.001 >= PEEK {
                 (p.open, p.wait) = (want, None);
                 // Begin at the current chapter, wherever the list was left.
                 self.ui.scrolls.remove(&id("toc-key"));

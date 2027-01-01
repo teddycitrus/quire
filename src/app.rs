@@ -71,12 +71,8 @@ pub struct Peek {
     pub shut: bool,
 }
 
-impl Peek {
-    /// Seconds the mouse has to stay before the list moves. It leaves a little sooner.
-    pub fn needs(&self) -> f32 {
-        if self.open { 0.35 } else { 0.5 }
-    }
-}
+/// Seconds the mouse has to rest at the edge before the list comes out, and to be away before it goes.
+pub const PEEK: f32 = 0.3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Panel {
@@ -1317,7 +1313,7 @@ impl App {
             t = t.min(s.clamp(0.01, 4.0));
         }
         if let Some(s) = self.peek.wait {
-            t = t.min((self.peek.needs() - s).max(0.01));
+            t = t.min((PEEK - s).max(0.01));
         }
         if self.full && self.idle < 2.5 {
             t = t.min(2.6 - self.idle);

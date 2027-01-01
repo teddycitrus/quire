@@ -705,7 +705,7 @@ fn the_chapters_slide_out_at_the_left_edge() {
         let area = a.page_area();
         // Passing over the edge does nothing. Resting there brings the list out.
         a.event(Ev::Move(6.0, 400.0));
-        pass(&mut a, 0.3);
+        pass(&mut a, 0.2);
         assert!(!a.peek.open);
         a.event(Ev::Move(700.0, 400.0));
         pass(&mut a, 1.0);
@@ -719,7 +719,7 @@ fn the_chapters_slide_out_at_the_left_edge() {
             a.tick(t);
             waited += t;
         }
-        assert!(a.peek.open && waited < 0.7, "{waited} s at the edge");
+        assert!(a.peek.open && (0.25..0.4).contains(&waited), "{waited} s at the edge");
         pass(&mut a, 3.0);
         assert_eq!(a.page_area(), area, "the text moved over");
         assert_eq!((a.moving(), a.sleep_ms()), (false, u32::MAX), "busy while the list is out");
@@ -742,7 +742,7 @@ fn the_chapters_slide_out_at_the_left_edge() {
         a.event(Ev::Move(500.0, 400.0));
         pass(&mut a, 0.2);
         assert!(a.peek.open, "it left too soon");
-        pass(&mut a, 0.3);
+        pass(&mut a, 0.2);
         assert!(!a.peek.open, "it stayed after the mouse had gone");
         // Once gone it takes no clicks.
         pass(&mut a, 1.0);
