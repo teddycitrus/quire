@@ -617,3 +617,165 @@ fn a_full_step_never_skips_or_cuts_a_line() {
         assert!(v.at_end() && n > 3, "{amount:?} took {n} steps");
     }
 }
+
+/// An app with a book open, and a way to let time pass.
+fn opened(name: &str, book: &str) -> (App, PathBuf) {
+    let root = std::env::temp_dir().join(format!("quire-{name}-{}", std::process::id()));
+    let mut a = App::new(gfx(), Store::load(Dirs { data: root.join("d"), cache: root.join("c") }), Arc::new(|| {})).unwrap();
+    a.speech.sandbox = true;
+    a.store.settings.auto_night = AutoNight::Off;
+    a.open(sample(book));
+    while a.loading.is_some() {
+        pass(&mut a, 0.1);
+    }
+    (a, root)
+}
+
+fn pass(a: &mut App, secs: f32) {
+    for _ in 0..(secs * 20.0).round() as u32 {
+        a.tick(0.05);
+        a.frame(0.05);
+    }
+}
+
+fn click(a: &mut App, x: f32, y: f32) {
+    a.event(Ev::Move(x, y));
+    pass(a, 0.1);
+    a.event(Ev::Down { clicks: 1, shift: false });
+    a.event(Ev::Up);
+}
+
+fn place(a: &mut App) -> (u32, u32) {
+    let v = &mut a.book.as_mut().unwrap().view;
+    v.compose();
+    (v.first_visible(), v.last_visible())
+}
+
+#[test]
+fn a_click_lands_on_one_thing_only() {
+    let (mut a, root) = opened("click", "sample.epub");
+    a.store.settings.learning = false;
+    a.store.settings.step_secs = Some(100.0);
+    a.chapter(1);
+    for (full, steps) in [(true, true), (true, false), (false, true), (false, false)] {
+        a.full = full;
+        a.store.settings.steps = steps;
+        let (w, h) = a.g.size();
+        // The lower row of the auto-scroll controls: how much, how fast, learn the pace.
+        for x in (0..27).map(|i| w / 2.0 - 265.0 + i as f32 * 20.0) {
+            for y in [h - 48.0, h - 40.0, h - 32.0, h - 24.0] {
+                if a.auto.is_none() {
+                    a.act(Action::AutoScroll);
+                }
+                // Gliding moves the book by itself.
+                a.auto.as_mut().unwrap().paused = true;
+                pass(&mut a, 0.1);
+                let before = place(&mut a).0;
+                click(&mut a, x, y);
+                assert_eq!(place(&mut a).0, before, "full screen {full}, steps {steps}: a click on the controls at {x}, {y} moved the book");
+            }
+        }
+        a.auto = None;
+    }
+    // A message over the page keeps its clicks as well.
+    a.look(|l| l.paged = true);
+    for full in [true, false] {
+        a.full = full;
+        a.notice = Some("Something the reader has to know, in a few words".into());
+        pass(&mut a, 0.1);
+        let (w, h) = a.g.size();
+        let before = place(&mut a).0;
+        for x in [-240.0, -100.0, 100.0, 180.0] {
+            click(&mut a, w / 2.0 + x, h - 44.0);
+        }
+        assert!(a.notice.is_some() && place(&mut a).0 == before, "a click on a message turned the page");
+    }
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_chapters_slide_out_at_the_left_edge() {
+    let (mut a, root) = opened("edge", "sample.epub");
+    a.store.settings.learning = false;
+    for full in [true, false] {
+        a.full = full;
+        a.event(Ev::Move(700.0, 400.0));
+        pass(&mut a, 1.0);
+        let area = a.page_area();
+        // Passing over the edge does nothing. Resting there brings the list out.
+        a.event(Ev::Move(6.0, 400.0));
+        pass(&mut a, 0.3);
+        assert!(!a.peek.open);
+        a.event(Ev::Move(700.0, 400.0));
+        pass(&mut a, 1.0);
+        assert!(!a.peek.open, "it came out after the mouse had gone");
+        a.event(Ev::Move(6.0, 400.0));
+        pass(&mut a, 0.1);
+        let mut waited = 0.1;
+        while !a.peek.open && waited < 1.0 {
+            assert!(!a.moving(), "drawing while only waiting");
+            let t = a.sleep_ms() as f32 / 1000.0;
+            a.tick(t);
+            waited += t;
+        }
+        assert!(a.peek.open && waited < 0.7, "{waited} s at the edge");
+        pass(&mut a, 3.0);
+        assert_eq!(a.page_area(), area, "the text moved over");
+        assert_eq!((a.moving(), a.sleep_ms()), (false, u32::MAX), "busy while the list is out");
+
+        // Choosing a chapter goes there. The list stays until the mouse leaves it.
+        let toc: Vec<u32> = a.book.as_ref().unwrap().view.doc.toc.iter().map(|t| t.pos).collect();
+        let top = if full { 0.0 } else { TOP } + 10.0;
+        for i in [1, 2, 0] {
+            click(&mut a, 100.0, top + 34.0 * i as f32 + 17.0);
+            assert_eq!(a.book.as_ref().unwrap().view.anchor, toc[i], "chapter {i}");
+            pass(&mut a, 1.0);
+            assert!(a.peek.open);
+        }
+        // The line under the chapters drags through the book.
+        let h = a.g.size().1;
+        click(&mut a, 160.0, h - PLACE + 18.0);
+        let done = a.book.as_mut().unwrap().view.progress();
+        assert!((done - 0.5).abs() < 0.05, "{done}");
+
+        a.event(Ev::Move(500.0, 400.0));
+        pass(&mut a, 0.2);
+        assert!(a.peek.open, "it left too soon");
+        pass(&mut a, 0.3);
+        assert!(!a.peek.open, "it stayed after the mouse had gone");
+        // Once gone it takes no clicks.
+        pass(&mut a, 1.0);
+        let before = place(&mut a).0;
+        click(&mut a, 100.0, top + 34.0 * 2.0 + 17.0);
+        assert_eq!(place(&mut a).0, before);
+
+        // Scrolling or clicking at the edge is reading, not asking for the list.
+        a.event(Ev::Move(6.0, 400.0));
+        a.event(Ev::Wheel { dy: -40.0, dx: 0.0, ctrl: false });
+        pass(&mut a, 2.0);
+        assert!(!a.peek.open);
+        a.event(Ev::Move(700.0, 400.0));
+        pass(&mut a, 0.1);
+        a.event(Ev::Move(6.0, 400.0));
+        pass(&mut a, 0.7);
+        assert!(a.peek.open);
+        // Escape sends it away, and it does not come straight back.
+        a.event(Ev::Key(Combo { vk: 0x1B, ctrl: false, shift: false, alt: false }));
+        pass(&mut a, 2.0);
+        assert!(!a.peek.open && a.full == full);
+    }
+    // Choosing a chapter gives the whole wait to the first block there.
+    a.store.settings.steps = true;
+    a.store.settings.step_secs = Some(10.0);
+    a.act(Action::AutoScroll);
+    pass(&mut a, 9.0);
+    a.chapter(1);
+    let at = place(&mut a).0;
+    pass(&mut a, 9.0);
+    assert_eq!(place(&mut a).0, at, "it moved on before the new chapter was read");
+    pass(&mut a, 2.0);
+    assert!(place(&mut a).0 > at);
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -77,9 +77,8 @@ impl App {
         let (w, h) = self.g.size();
         let p = self.pal;
         let side = if matches!(self.panel, Panel::Settings | Panel::Theme) { PANEL_W.min(w) } else { 0.0 };
-        if side > 0.0 {
-            self.ui.covered.push(rect(w - side, 0.0, side, h));
-        }
+        let notice = self.notice_rect();
+        self.ui.covered = vec![rect(w - side, 0.0, side, h), notice];
         let main = rect(0.0, 0.0, if w - side > 420.0 { w - side } else { w }, h);
         let pad = (main.w * 0.05).clamp(20.0, 56.0);
 
@@ -97,7 +96,9 @@ impl App {
             }
             self.g.text(&t.l, note.x, note.y, p.muted);
             self.corner(main);
+            self.ui.covered = vec![notice];
             self.right_panel(rect(w - side, 0.0, side, h));
+            self.ui.covered.clear();
             return;
         }
 
@@ -204,8 +205,9 @@ impl App {
         if let Some(b) = open {
             self.open(b.path.into());
         }
-        self.ui.covered.clear();
+        self.ui.covered = vec![notice];
         self.right_panel(rect(w - side, 0.0, side, h));
+        self.ui.covered.clear();
     }
 
     /// Buttons in the top right corner of the library. Returns where they begin.
@@ -242,32 +244,90 @@ impl App {
     fn reader(&mut self) {
         let (w, h) = self.g.size();
         let area = self.page_area();
-        let near_edge = self.ui.input.at.1 >= 0.0 && (self.ui.input.at.1 < 60.0 || self.ui.input.at.1 > h - 60.0);
+        let peek = self.peek_shown();
         let open = self.panel != Panel::None || self.side != Side::None;
-        let bars = !self.full || open || self.idle < 2.5 && near_edge;
+        let y = self.ui.input.at.1;
+        let bars = !self.full || open || self.idle < 2.5 && (0.0..60.0).contains(&y) && !peek.has(self.ui.input.at);
+        let bar = if bars { rect(0.0, 0.0, w, TOP) } else { Rect::default() };
         let side = if self.side == Side::None { Rect::default() } else { rect(0.0, TOP, SIDE_W.min(w), h - TOP) };
         let panel = if self.panel == Panel::None { Rect::default() } else { rect(w - PANEL_W.min(w), TOP, PANEL_W.min(w), h - TOP) };
         let dock = self.dock_rect(area);
 
-        // Tell the page which parts of it are hidden.
-        let mut cover = vec![side, panel, dock, self.offer_rect()];
-        if bars {
-            cover.push(rect(0.0, 0.0, w, TOP));
-            cover.push(rect(area.x, h - BOTTOM, area.w, BOTTOM));
-        }
-        self.ui.covered = cover;
+        // From the bottom up. Each one only gets the mouse where nothing above it is, so that
+        // a click never lands on two things.
+        let over = [bar, dock, side, panel, peek, self.offer_rect(), self.notice_rect()];
+        self.ui.covered = over.to_vec();
         self.page(area);
-        self.ui.covered.clear();
-
+        self.ui.covered = over[1..].to_vec();
         if bars {
-            self.ui.covered.push(self.offer_rect());
             self.top_bar(w);
-            self.bottom_bar(rect(area.x, h - BOTTOM, area.w, BOTTOM));
-            self.ui.covered.clear();
         }
+        self.ui.covered = over[2..].to_vec();
         self.dock(dock);
+        self.ui.covered = over[3..].to_vec();
         self.left_side(side);
+        self.ui.covered = over[4..].to_vec();
         self.right_panel(panel);
+        self.ui.covered = over[5..].to_vec();
+        self.peek(peek);
+        self.ui.covered.clear();
+    }
+
+    // ---- the chapter list at the left edge ----
+
+    /// Where the list is when it is out.
+    fn peek_rect(&self) -> Rect {
+        let (w, h) = self.g.size();
+        let top = if self.full && self.panel == Panel::None { 0.0 } else { TOP };
+        rect(0.0, top, SIDE_W.min(w - 60.0), h - top)
+    }
+
+    /// Where it is now, while it slides in or out.
+    fn peek_shown(&mut self) -> Rect {
+        let r = self.peek_rect();
+        let t = self.ui.ease(id("peek"), self.peek.open as u8 as f32, 18.0);
+        if t == 0.0 || self.side != Side::None { Rect::default() } else { rect(self.g.snap((t - 1.0) * r.w), r.y, r.w, r.h) }
+    }
+
+    fn peek(&mut self, r: Rect) {
+        if r.w == 0.0 {
+            return;
+        }
+        let p = self.pal;
+        self.g.fill(r, p.panel);
+        self.g.fill(rect(r.right() - self.g.hair(), r.y, self.g.hair(), r.h), p.line);
+        self.contents(rect(r.x, r.y + 10.0, r.w, r.h - 10.0));
+    }
+
+    /// Slide the list out once the mouse has rested at the edge, and back once it has left.
+    pub(crate) fn watch_edge(&mut self, dt: f32) {
+        let at = self.ui.input.at;
+        let (w, h) = self.g.size();
+        let room = self.panel == Panel::None || w >= SIDE_W + PANEL_W;
+        if self.book.is_none() || self.loading.is_some() || self.side != Side::None || self.pop != Pop::None || !room {
+            self.dirty |= self.peek.open;
+            self.peek = Peek::default();
+            return;
+        }
+        let near = (0.0..EDGE).contains(&at.0) && (60.0..h).contains(&at.1) && !self.dock_rect(self.page_area()).has(at);
+        let r = self.peek_rect();
+        let inside = rect(r.x, r.y, r.w + 16.0, r.h).has(at);
+        let p = &mut self.peek;
+        p.shut &= near;
+        let want = if p.open { inside || self.ui.dragging() } else { near && !p.shut && !self.ui.input.down };
+        if want == p.open {
+            p.wait = None;
+        } else if let Some(t) = &mut p.wait {
+            *t += dt;
+            if *t + 0.001 >= p.needs() {
+                (p.open, p.wait) = (want, None);
+                // Begin at the current chapter, wherever the list was left.
+                self.ui.scrolls.remove(&id("toc-key"));
+                self.dirty = true;
+            }
+        } else {
+            p.wait = Some(0.0);
+        }
     }
 
     fn page(&mut self, area: Rect) {
@@ -321,6 +381,10 @@ impl App {
         let fixed = b.view.fixed();
         let old = self.hover_link;
         self.hover_link = None;
+        if over && (self.ui.input.press || self.ui.input.wheel != 0.0) {
+            // Whoever turns pages or scrolls with the mouse at the edge wants the page.
+            self.peek.shut = true;
+        }
         if over && self.ui.input.wheel != 0.0 {
             let d = self.ui.input.wheel;
             if b.view.look.paged {
@@ -484,11 +548,12 @@ impl App {
         }
     }
 
-    fn bottom_bar(&mut self, bar: Rect) {
+    /// Where the reader is in the book, and a line to drag along. Sits under the chapters.
+    fn place(&mut self, r: Rect) {
         let p = self.pal;
-        self.g.fill(bar, p.page);
+        self.g.fill(rect(r.x, r.y, r.w, self.g.hair()), p.line);
         let cur = self.toc_index();
-        let track = rect(bar.x + 24.0, bar.y + 2.0, bar.w - 48.0, 16.0);
+        let track = rect(r.x + 20.0, r.y + 10.0, r.w - 40.0, 16.0);
         let k = id("scrub");
         let (hot, _, _) = self.ui.click(k, track);
         let held = self.ui.active() == k;
@@ -503,6 +568,9 @@ impl App {
             t = at;
             b.view.goto((at * len) as u32);
             self.glide = 0.0;
+            if let Some(a) = &mut self.auto {
+                a.left = 0.0;
+            }
             self.dirty = true;
         }
         let grow = self.ui.ease(k, (hot || held) as u8 as f32, 20.0);
@@ -510,38 +578,26 @@ impl App {
         self.g.fill_round(rect(track.x, track.cy() - hh / 2.0, track.w, hh), hh / 2.0, p.page.mix(p.ink, 0.16));
         self.g.fill_round(rect(track.x, track.cy() - hh / 2.0, (track.w * t).max(hh), hh), hh / 2.0, p.accent);
         if grow > 0.05 {
-            // Chapter marks appear when they are useful.
-            for c in b.view.doc.toc.iter().filter(|c| c.depth == 0) {
-                let x = track.x + track.w * c.pos as f32 / len;
-                self.g.fill(rect(self.g.snap(x), track.cy() - hh / 2.0, self.g.hair(), hh), p.page.alpha(grow));
-            }
             self.g.circle(track.x + track.w * t, track.cy(), 4.0 + 3.0 * grow, p.accent);
         }
-        if (hot || held) && !b.view.doc.is_empty() {
-            let d = &b.view.doc;
-            let pos = (at * len) as u32;
-            let s = if d.is_paged() { format!("Page {}", d.block_at(pos) + 1) } else { d.toc_at(pos).map_or(pct(at), |i| format!("{}  {}", d.toc[i].title, pct(at))) };
-            let t = self.ui.text(&s, Font::Small, 360.0);
-            let x = (self.ui.input.at.0 - t.w / 2.0 - 9.0).min(bar.right() - t.w - 24.0).max(bar.x + 6.0);
-            let r = rect(self.g.snap(x), track.y - t.h - 16.0, t.w + 18.0, t.h + 10.0);
-            self.g.fill_round(r, 5.0, p.ink);
-            self.g.text(&t.l, r.x + 9.0, r.y + 5.0, p.page);
-        }
-        let line = rect(bar.x + 24.0, bar.y + 18.0, bar.w - 48.0, 22.0);
         let d = b.view.doc.clone();
         let (anchor, last) = (b.view.anchor, b.view.last_visible());
-        let right = if d.is_paged() {
-            format!("Page {} of {}", d.block_at(anchor) + 1, d.blocks.len())
+        let (left, right) = if hot || held {
+            // What is under the mouse.
+            let pos = (at * len) as u32;
+            if d.is_paged() { (format!("Page {}", d.block_at(pos) + 1), String::new()) } else { (d.toc_at(pos).map_or(String::new(), |i| d.toc[i].title.clone()), pct(at)) }
+        } else if d.is_paged() {
+            (format!("Page {} of {}", d.block_at(anchor) + 1, d.blocks.len()), String::new())
+        } else if t >= 1.0 {
+            (pct(t), String::new())
         } else {
             let end = d.toc.iter().map(|t| t.pos).filter(|p| *p > anchor && cur.is_none_or(|i| *p > d.toc[i].pos)).min().unwrap_or(d.len());
             let min = end.saturating_sub(last.min(end)) as f32 / 6.0 / 230.0;
-            let left = if min < 1.0 { "less than a minute".into() } else { format!("{min:.0} min") };
-            if t >= 1.0 { pct(t) } else { format!("{}   {left} left in chapter", pct(t)) }
+            (pct(t), if min < 1.0 { "Less than a minute left in chapter".into() } else { format!("{min:.0} min left in chapter") })
         };
+        let line = rect(track.x, r.y + 28.0, track.w, 20.0);
         let rw = self.ui.label_right(&self.g, line, &right, Font::Small, p.muted);
-        if let Some(i) = cur {
-            self.ui.label(&self.g, rect(line.x, line.y, (line.w - rw - 24.0).max(0.0), line.h), &d.toc[i].title, Font::Small, p.muted);
-        }
+        self.ui.label(&self.g, rect(line.x, line.y, (line.w - rw - 16.0).max(0.0), line.h), &left, Font::Small, p.muted);
     }
 
     // ---- floating transport for listening and auto-scroll ----
@@ -720,8 +776,10 @@ impl App {
         }
     }
 
-    fn contents(&mut self, r: Rect) {
+    fn contents(&mut self, mut r: Rect) {
         let p = self.pal;
+        r.h -= PLACE;
+        self.place(rect(r.x, r.bottom(), r.w, PLACE));
         let cur = self.toc_index();
         let Some(b) = &self.book else { return };
         let d = b.view.doc.clone();
@@ -1464,15 +1522,14 @@ impl App {
 
     // ---- messages ----
 
-    /// Where the reader is told that their pace has been learned: over the progress bar, so
-    /// that no text is hidden.
+    /// Where the reader is told that their pace has been learned.
     fn offer_rect(&self) -> Rect {
         if self.offer.is_none() || self.notice.is_some() {
             return Rect::default();
         }
         let (w, h) = self.g.size();
         let bw = (w - 16.0).min(500.0);
-        rect(((w - bw) / 2.0).round(), h - BOTTOM + 1.0, bw, BOTTOM - 4.0)
+        rect(((w - bw) / 2.0).round(), h - self.dock_height() - 50.0, bw, 42.0)
     }
 
     fn offer(&mut self) {
@@ -1500,6 +1557,14 @@ impl App {
         self.ui.label(&self.g, c, if c.w > 300.0 { "Auto-scroll now matches your reading pace" } else { "Auto-scroll matches your pace" }, Font::Body, p.ink);
     }
 
+    fn notice_rect(&mut self) -> Rect {
+        let Some(n) = self.notice.clone() else { return Rect::default() };
+        let (w, h) = self.g.size();
+        let bw = (w - 32.0).min(520.0);
+        let th = self.ui.text_with(&n, Font::Body, bw - 84.0, None, 0).h;
+        rect(((w - bw) / 2.0).round(), h - self.dock_height() - th - 48.0, bw, th + 32.0)
+    }
+
     fn messages(&mut self) {
         self.offer();
         let (w, h) = self.g.size();
@@ -1508,9 +1573,8 @@ impl App {
             self.ui.cursor = Cursor::Wait;
         }
         if let Some(n) = self.notice.clone() {
-            let bw = (w - 32.0).min(520.0);
-            let t = self.ui.text_with(&n, Font::Body, bw - 84.0, None, 0);
-            let r = rect(((w - bw) / 2.0).round(), h - t.h - 60.0, bw, t.h + 32.0);
+            let r = self.notice_rect();
+            let t = self.ui.text_with(&n, Font::Body, r.w - 84.0, None, 0);
             self.g.fill_round(r, 10.0, p.ink);
             self.g.text(&t.l, r.x + 20.0, r.y + 16.0, p.page);
             let x = rect(r.right() - 48.0, r.cy() - 17.0, 34.0, 34.0);
@@ -1524,8 +1588,9 @@ impl App {
         if let Some((s, left)) = self.toast.clone() {
             let t = self.ui.text(&s, Font::Body, w - 60.0);
             let a = (left * 5.0).clamp(0.0, 1.0);
-            let up = self.dock_height();
-            let r = rect(((w - t.w) / 2.0 - 18.0).round(), h - BOTTOM - 52.0 - up, t.w + 36.0, 38.0);
+            let over = self.offer_rect();
+            let up = if over.w > 0.0 { h - over.y } else { self.dock_height() };
+            let r = rect(((w - t.w) / 2.0 - 18.0).round(), h - 54.0 - up, t.w + 36.0, 38.0);
             self.g.fill_round(r, 19.0, p.ink.alpha(a));
             self.g.text(&t.l, r.x + 18.0, self.g.snap(r.y + (r.h - t.h) / 2.0), p.page.alpha(a));
         }

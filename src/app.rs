@@ -61,6 +61,23 @@ pub enum Side {
     Find,
 }
 
+/// The chapter list that slides out while the mouse rests at the left edge.
+#[derive(Default)]
+pub struct Peek {
+    pub open: bool,
+    /// Seconds the mouse has been where it asks for a change.
+    pub wait: Option<f32>,
+    /// The edge was used for something else, so it stays closed until the mouse leaves it.
+    pub shut: bool,
+}
+
+impl Peek {
+    /// Seconds the mouse has to stay before the list moves. It leaves a little sooner.
+    pub fn needs(&self) -> f32 {
+        if self.open { 0.35 } else { 0.5 }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Panel {
     None,
@@ -126,6 +143,7 @@ pub struct App {
     import_rx: Option<Receiver<Vec<Book>>>,
     pub importing: bool,
     pub side: Side,
+    pub peek: Peek,
     pub panel: Panel,
     pub pop: Pop,
     pub pop_at: Rect,
@@ -172,11 +190,14 @@ pub struct App {
 }
 
 pub const TOP: f32 = 48.0;
-pub const BOTTOM: f32 = 46.0;
 /// Height of the strip that holds the listening and auto-scroll controls.
 pub const DOCK: f32 = 64.0;
 pub const DOCK_AUTO: f32 = 108.0;
 pub const SIDE_W: f32 = 320.0;
+/// How close to the left edge the mouse has to rest to bring out the chapter list.
+pub const EDGE: f32 = 24.0;
+/// Height of the reader's place in the book, under the chapters.
+pub const PLACE: f32 = 56.0;
 pub const PANEL_W: f32 = 340.0;
 
 fn thumbnail(doc: &Doc, to: &Path) {
@@ -248,6 +269,7 @@ impl App {
             import_rx: None,
             importing: false,
             side: Side::None,
+            peek: Peek::default(),
             panel: Panel::None,
             pop: Pop::None,
             pop_at: Rect::default(),
@@ -449,6 +471,7 @@ impl App {
         self.find = Find::default();
         self.history.clear();
         self.side = Side::None;
+        self.peek = Peek::default();
         self.pop = Pop::None;
         if matches!(self.panel, Panel::Text | Panel::Listen) {
             self.panel = Panel::None;
@@ -599,7 +622,7 @@ impl App {
         if self.full && self.side == Side::None && self.panel == Panel::None {
             return rect(0.0, 0.0, w, h - dock);
         }
-        let mut r = rect(0.0, TOP, w, (h - TOP - BOTTOM - dock).max(40.0));
+        let mut r = rect(0.0, TOP, w, (h - TOP - dock).max(40.0));
         // Side panels push the page over when there is room, and cover it otherwise.
         if self.side != Side::None && r.w - SIDE_W >= 420.0 {
             r.take_left(SIDE_W);
@@ -649,6 +672,9 @@ impl App {
             b.view.goto_end()
         } else {
             b.view.goto(pos)
+        }
+        if let Some(a) = &mut self.auto {
+            a.left = 0.0;
         }
         self.moved();
     }
@@ -968,7 +994,7 @@ impl App {
         if !self.store.settings.learning {
             return;
         }
-        let busy = self.auto.is_some() || self.speech.active() || self.panel != Panel::None || self.loading.is_some();
+        let busy = self.auto.is_some() || self.speech.active() || self.panel != Panel::None || self.peek.open || self.loading.is_some();
         // Pages that are pictures do not say how much there is to read on them.
         let Some(b) = self.book.as_mut().filter(|b| !busy && !b.view.fixed()) else { return self.pace.pause() };
         b.view.compose();
@@ -1217,6 +1243,8 @@ impl App {
         } else if self.ui.ring {
             self.ui.blur();
         } else if self.notice.take().is_some() || self.offer.take().is_some() || self.sel.take().is_some() {
+        } else if self.peek.open {
+            self.peek = Peek { shut: true, ..Peek::default() };
         } else if self.panel != Panel::None {
             self.panel = Panel::None;
         } else if self.side != Side::None {
@@ -1288,6 +1316,9 @@ impl App {
         if let Some(s) = self.offer {
             t = t.min(s.clamp(0.01, 4.0));
         }
+        if let Some(s) = self.peek.wait {
+            t = t.min((self.peek.needs() - s).max(0.01));
+        }
         if self.full && self.idle < 2.5 {
             t = t.min(2.6 - self.idle);
         }
@@ -1302,6 +1333,7 @@ impl App {
     pub fn tick(&mut self, dt: f32) {
         self.idle += dt;
         self.auto_night();
+        self.watch_edge(dt);
         if let Some(s) = &mut self.save_in {
             *s -= dt;
             let waited = self.unsaved.get_or_insert(0.0);

@@ -93,6 +93,8 @@ Direct2D. There is no browser inside.
   both kinds of auto-scroll to your speed, then tells you.
 * **Read aloud** with every word highlighted, using Windows voices, natural
   voices that run on your PC, or your own ElevenLabs key.
+* **Nothing but the text on screen.** Rest the mouse at the left edge for half a
+  second and the chapters slide out. Move away and they are gone.
 * **Find** ignores case, accents and curly quotes.
 * **A library** with covers, progress and bookmarks. Books keep their place even
   after the file is moved or renamed.
@@ -288,6 +290,9 @@ Windows.
 Click the outer edges of a page to turn it, drag to select text, and right-click
 for copying, searching or listening from that point. Hold Ctrl and turn the wheel
 to change the text size.
+
+Rest the mouse at the left edge to bring out the chapters, with how far you are
+and a line to drag through the book. **Contents** keeps them open beside the text.
 
 ### Keyboard
 
